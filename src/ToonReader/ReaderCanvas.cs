@@ -484,6 +484,9 @@ public sealed class ReaderCanvas : IDisposable
         {
             _pageCursor = 0;
         }
+        // 解码窗口以 _curPageIdx 为起点。换书/恢复时必须同步，否则它停在上一本的页码
+        // （或 0），后台只会去解码旧位置，恢复页永远不解码 → 首次打开黑屏，滚一下才出图。
+        _curPageIdx = _pageCursor;
         Log.W($"阅读模式={ModeName}{(_readMode == 2 ? (_rtl ? "·右开" : "·左开") : "")}（Ctrl+M 切换）");
 
         UpdateDecodeHint();
@@ -610,6 +613,9 @@ public sealed class ReaderCanvas : IDisposable
         }
         _offset = Math.Clamp(newOffset, 0, _maxOffset);
         _scrollTarget = _offset;
+        // 重排/恢复后偏移已变，但这里绕过了 Offset 属性的 setter，必须自己同步页码；
+        // 解码管线按 _curPageIdx 找候选页，页码不同步会让恢复页永不解码（首次打开黑屏）。
+        _curPageIdx = Locate(_offset).page;
     }
 
     private (int page, float local) Locate(float worldY)
@@ -633,6 +639,12 @@ public sealed class ReaderCanvas : IDisposable
         {
             _offset = Math.Clamp(value, 0, _maxOffset);
             _curPageIdx = Locate(_offset).page;
+            // 恢复页尚未解码时用户已经自己滚走了：放弃"解码后再校正回旧位置"，以用户操作为准。
+            if (_pendingRestorePage >= 0)
+            {
+                _pendingRestorePage = -1;
+                Log.W("用户已滚动/跳转，取消恢复位置的后续自动校正");
+            }
         }
     }
 

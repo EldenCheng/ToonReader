@@ -16,9 +16,9 @@
     <ApplicationIcon>..\..\Design\app.ico</ApplicationIcon>
 
     <!-- 发布版本号：只改这里。AssemblyVersion 决定 exe 属性页里的版本 -->
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.0.1</Version>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
+    <FileVersion>1.0.1.0</FileVersion>
     <Product>ToonReader</Product>
     <AssemblyTitle>ToonReader 条漫阅读器</AssemblyTitle>
     <Description>Windows 原生条漫（webtoon）阅读器：竖向无缝滚动、RAR/ZIP/CBZ/EPUB/文件夹直读、自动记忆阅读进度与缩放。便携免安装。</Description>

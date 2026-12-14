@@ -145,7 +145,11 @@ public static class ModeGuesser
         int n = provider.Pages.Count;
         if (n == 0) return 0;
         int take = Math.Min(samples, n);
-        double sum = 0; int got = 0;
+        // 直接收集每页"高/宽"再取**中位数**。
+        // 旧实现先平均"宽/高"再取倒数（等于调和平均）：条漫里偶发一张横幅页
+        // （实测 720x107，宽/高=6.7）就会把均值从 0.24 拉到 1.05，整部条漫被判成页漫。
+        // 中位数对个别短页/横幅页不敏感，抽到 8 页足够稳。
+        var hws = new List<double>(take);
         for (int i = 0; i < take; i++)
         {
             int idx = take == n ? i : (int)((i + 0.5) * n / take);   // 均匀抽样，避开首尾扉页
@@ -156,18 +160,16 @@ public static class ModeGuesser
                     System.Windows.Media.Imaging.BitmapCreateOptions.DelayCreation,
                     System.Windows.Media.Imaging.BitmapCacheOption.None);
                 if (fr.PixelWidth > 0 && fr.PixelHeight > 0)
-                {
-                    sum += fr.PixelWidth / (double)fr.PixelHeight;
-                    got++;
-                }
+                    hws.Add(fr.PixelHeight / (double)fr.PixelWidth);
             }
             catch { }
         }
-        if (got == 0) return 0;
-        double avgAspect = sum / got;      // 宽/高
-        double hw = avgAspect > 0.01 ? 1.0 / avgAspect : 0;
+        if (hws.Count == 0) return 0;
+        hws.Sort();
+        int m = hws.Count / 2;
+        double hw = hws.Count % 2 == 1 ? hws[m] : (hws[m - 1] + hws[m]) / 2;
         int mode = hw >= 2.5 ? 0 : 1;
-        Log.W($"模式识别 抽样={got}页 平均高宽比={hw:F2} → 建议{(mode == 0 ? "条漫连续" : "页漫")}");
+        Log.W($"模式识别 抽样={hws.Count}页 中位高宽比={hw:F2}（范围 {hws[0]:F2}~{hws[^1]:F2}）→ 建议{(mode == 0 ? "条漫连续" : "页漫")}");
         return mode;
     }
 }

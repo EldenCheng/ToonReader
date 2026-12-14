@@ -41,7 +41,7 @@ dotnet build src\ToonReader\ToonReader.csproj
 src\ToonReader\bin\Debug\net8.0-windows\ToonReader.exe
 
 # 发布便携包（改成 ToonReader.exe + app\ 的布局并打 zip，输出到 dist\）
-powershell -ExecutionPolicy Bypass -File tools\build_portable.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File tools\build_portable.ps1 -Version 1.0.1
 ```
 
 发布包里的 `ToonReader.exe` 是个极小的启动器（系统自带的 `csc.exe` 编译，.NET Framework 4.8），它把数据目录定在自己旁边、再转交参数启动 `app\ToonReader.exe`——这样 274 个运行时文件全收进 `app\`，根目录保持干净。

@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>ToonReader</AssemblyName>
+    <RootNamespace>ToonReader</RootNamespace>
+    <NullableContextAnnotations>disable</NullableContextAnnotations>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+
+    <!-- 图标：Design\app.ico（内含 16~256 多尺寸），资源管理器/任务栏/窗口标题栏共用 -->
+    <ApplicationIcon>..\..\Design\app.ico</ApplicationIcon>
+
+    <!-- 发布版本号：只改这里。AssemblyVersion 决定 exe 属性页里的版本 -->
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>ToonReader</Product>
+    <AssemblyTitle>ToonReader 条漫阅读器</AssemblyTitle>
+    <Description>Windows 原生条漫（webtoon）阅读器：竖向无缝滚动、RAR/ZIP/CBZ/EPUB/文件夹直读、自动记忆阅读进度与缩放。便携免安装。</Description>
+    <Company>EldenCheng</Company>
+    <Copyright>Copyright (c) 2025 EldenCheng</Copyright>
+    <RepositoryUrl>https://github.com/EldenCheng/ToonReader</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 使用说明：单一来源（Design\使用说明.md），编译进 exe，F1 直接读出来显示 -->
+    <EmbeddedResource Include="..\..\Design\使用说明.md">
+      <LogicalName>Help.md</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct2D1" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D9" Version="3.8.3" />
+    <!-- 阶段 1：rar/7z/tar 随机 entry 直读 -->
+    <PackageReference Include="SharpCompress" Version="0.50.12" />
+    <!-- 阶段 1：进度/书库单文件库 -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.34" />
+    <PackageReference Include="System.Memory" Version="4.5.5" />
+  </ItemGroup>
+
+</Project>

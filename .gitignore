@@ -1,0 +1,38 @@
+# ===== 构建产物 =====
+bin/
+obj/
+*.user
+.vs/
+dist/
+publish/
+*.zip
+
+# ===== 本机工具链缓存（体积大、可重建）=====
+.nuget/
+.dotnethome/
+tools/nuget-offline/
+
+# ===== 绝不入库：私人漫画样本与参考资料 =====
+example/
+reference/
+NuGet/
+issues/
+runs/
+
+# ===== 运行时产生的日志/抓图/探针输出 =====
+*.log
+*.png
+*.jpg
+*.jpeg
+# 文档与图标用的图片要入库
+!Design/*.png
+!docs/**/*.png
+
+# ===== 本机设置与书库（含真实漫画路径，务必排除）=====
+settings.json
+library.db
+library.db-wal
+library.db-shm
+
+# ===== 本机凭据（绝不能入库）=====
+github.txt

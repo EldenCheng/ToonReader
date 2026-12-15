@@ -21,16 +21,37 @@ public sealed class BookProvider : IPageProvider
     public string? Title { get; }
     public IReadOnlyList<Chapter> Chapters => _chapters;
     public int ChapterCount => _chapters.Count;
+    public int ChapterPageStart(int chapterIndex) =>
+        _chapterStart[Math.Clamp(chapterIndex, 0, _chapterStart.Length - 1)];
+    public int ChapterPageCount(int chapterIndex) =>
+        _chapterPageCount[Math.Clamp(chapterIndex, 0, _chapterPageCount.Length - 1)];
 
     public BookProvider(string path)
+        : this(Directory.Exists(path)
+            ? DiscoverChapters(path)
+            : new List<Chapter> { new(path, Path.GetFileNameWithoutExtension(path)) },
+            path, null)
     {
-        SourcePath = path;
+    }
+
+    /// <summary>书库用：显式章列表（路径 + 标签）+ 书根路径。章顺序由调用方（数据库 sort_key）决定。
+    /// 打开失败的章仍占一个下标但 0 页，章节跳转时映射到下一章的起点。</summary>
+    public BookProvider(IReadOnlyList<Chapter> chapters, string sourcePath, string? title = null)
+        : this(chapters.ToList(), sourcePath, title)
+    {
+    }
+
+    private readonly int[] _chapterStart;
+    private readonly int[] _chapterPageCount;
+
+    private BookProvider(List<Chapter> chapters, string sourcePath, string? title)
+    {
+        if (chapters.Count == 0) throw new InvalidDataException("这本书没有任何章节");
+        SourcePath = sourcePath;
+        Title = title;
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
-        var found = Directory.Exists(path) ? DiscoverChapters(path) : new List<Chapter> { new(path, Path.GetFileNameWithoutExtension(path)) };
-        if (found.Count == 0)
-            throw new InvalidDataException($"这个文件夹里没有找到漫画（既没有图片，也没有压缩包/epub）：{path}");
-        _chapters = found;
+        _chapters = chapters;
 
         // 逐章列清单（只读目录/中央目录，不解压）。章多时这步是打开耗时大头，
         // 所以**并行打开**（26 章 rar 单线程 2.8s → 并行 ~0.4s），最后只保留 LRU 个句柄。
@@ -44,9 +65,13 @@ public sealed class BookProvider : IPageProvider
             });
 
         var names = new List<string>(4096);
+        var starts = new int[_chapters.Count];
+        var counts = new int[_chapters.Count];
         _open = new List<IPageProvider>(new IPageProvider?[_chapters.Count].Select(x => x!));
+        int pageStart = 0;
         for (int ci = 0; ci < _chapters.Count; ci++)
         {
+            starts[ci] = pageStart;
             var p = opened[ci];
             if (p is null) { _chapters[ci] = _chapters[ci] with { Label = _chapters[ci].Label + "(跳过)" }; continue; }
             for (int i = 0; i < p.Pages.Count; i++)
@@ -54,8 +79,12 @@ public sealed class BookProvider : IPageProvider
                 _flat.Add((ci, i, p.Pages[i]));
                 names.Add(_chapters.Count > 1 ? $"{_chapters[ci].Label}/{p.Pages[i]}" : p.Pages[i]);
             }
+            counts[ci] = p.Pages.Count;
+            pageStart += p.Pages.Count;
             _open[ci] = p;
         }
+        _chapterStart = starts;
+        _chapterPageCount = counts;
         // 只留开头 3 章句柄（滚动时会按需重开）
         for (int ci = 0; ci < _chapters.Count; ci++)
         {
@@ -66,7 +95,7 @@ public sealed class BookProvider : IPageProvider
         Pages = names;
         if (_flat.Count == 0) throw new InvalidDataException("这本书里没有任何图片页");
         sw.Stop();
-        Log.W($"BookProvider 打开 {Path.GetFileName(path)} 章数={_chapters.Count} 总页数={_flat.Count} 耗时={sw.ElapsedMilliseconds}ms");
+        Log.W($"BookProvider 打开 {Path.GetFileName(sourcePath)} 章数={_chapters.Count} 总页数={_flat.Count} 耗时={sw.ElapsedMilliseconds}ms");
     }
 
     /// <summary>发现章：含图片的文件夹 / 压缩包 / epub 各算一章；含图片的目录不再下钻。</summary>

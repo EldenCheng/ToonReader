@@ -62,6 +62,12 @@ public sealed class RunOptions
     public int StartMode { get; private set; } = -1;
     /// <summary>启动即翻到指定页（0 基，诊断用）。</summary>
     public int StartPage { get; private set; } = -1;
+    /// <summary>诊断：启动即打开书库里的一本书（0 = 不打开）。</summary>
+    public long OpenBookId { get; private set; }
+    /// <summary>诊断：与 OpenBookId 联用，打开后跳到该真实章节的章首（0 = 按上次进度）。</summary>
+    public long OpenChapterId { get; private set; }
+    /// <summary>诊断：无路径启动时直接进入指定书的详情页（0 = 书库首页）。</summary>
+    public long StartDetailBookId { get; private set; }
 
     public static RunOptions Parse(string[] args)
     {
@@ -98,6 +104,21 @@ public sealed class RunOptions
                     case "hud": o.Hud = val.Length == 0 || val == "1" || val == "true"; break;
                     case "zoom": o.Zoom = float.TryParse(val, out var zz) ? Math.Clamp(zz, ReaderCanvas.ZoomMin, ReaderCanvas.ZoomMax) : -1; break;
                     case "uistate": if (val.Length > 0) o.UiState = val; break;
+                    case "openbook":
+                        {
+                            var sep = val.IndexOf(':');
+                            if (sep > 0 && long.TryParse(val[..sep], out var bookId) && bookId > 0)
+                            {
+                                o.OpenBookId = bookId;
+                                if (long.TryParse(val[(sep + 1)..], out var chapterId) && chapterId > 0)
+                                    o.OpenChapterId = chapterId;
+                            }
+                            else if (long.TryParse(val, out bookId) && bookId > 0) o.OpenBookId = bookId;
+                            break;
+                        }
+                    case "startdetail":
+                        if (long.TryParse(val, out var detailId) && detailId > 0) o.StartDetailBookId = detailId;
+                        break;
                     case "uisnapshot":
                         {
                             var sep = val.IndexOf(':');
@@ -122,7 +143,8 @@ public sealed class RunOptions
                         }
                     case "log": if (val.Length > 0) o.LogPath = val; break;
                     case "mode": o.StartMode = int.TryParse(val, out var md) ? Math.Clamp(md, 0, 2) : -1; break;
-                    case "page": o.StartPage = int.TryParse(val, out var pg) ? Math.Max(0, pg) : 0; break;                    case "width": o.Width = double.TryParse(val, out var w) ? w : o.Width; break;
+                    case "page": o.StartPage = int.TryParse(val, out var pg) ? Math.Max(0, pg) : 0; break;
+                    case "width": o.Width = double.TryParse(val, out var w) ? w : o.Width; break;
                     case "height": o.Height = double.TryParse(val, out var h) ? h : o.Height; break;
                 }
             }
@@ -196,4 +218,3 @@ public static class Log
         lock (Gate) { _w?.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {msg}"); }
     }
 }
-

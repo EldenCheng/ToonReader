@@ -1,4 +1,5 @@
 using System.IO;
+using System.Globalization;
 using Microsoft.Data.Sqlite;
 
 namespace ToonReader;
@@ -74,7 +75,8 @@ public sealed class LibraryDb : IDisposable
                  cover_chapter_id INTEGER,
                  meta_json TEXT,
                  created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL);");
+                 updated_at TEXT NOT NULL,
+                 in_library INTEGER NOT NULL DEFAULT 0);");
         Exec(@"CREATE TABLE IF NOT EXISTS Chapter(
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  book_id INTEGER NOT NULL,
@@ -86,6 +88,7 @@ public sealed class LibraryDb : IDisposable
                  size_bytes INTEGER,
                  file_fingerprint TEXT,
                  sort_key TEXT,
+                 is_source INTEGER NOT NULL DEFAULT 0,
                  UNIQUE(book_id, file_path));");
         Exec(@"CREATE TABLE IF NOT EXISTS ReadProgress(
                  book_id INTEGER PRIMARY KEY,
@@ -111,12 +114,85 @@ public sealed class LibraryDb : IDisposable
                  decision INTEGER NOT NULL,
                  file_fingerprint TEXT,
                  updated_at TEXT NOT NULL);");
+        MigrateSchema();
         _running = true;
         _lastFlushTs = Environment.TickCount64;
         _writer = new Thread(WriterLoop) { IsBackground = true, Name = "LibraryDbWriter" };
         _writer.Start();
         Log.W($"LibraryDb 就绪 {_dbPath}");
     }
+
+    /// <summary>阶段 3：旧库的每一章都是"自动打开源"生成的容器章。把它们标成隐藏源章并挪走 file_path，
+    /// 这样以后手工建档的真实章不会撞 UNIQUE(book_id,file_path)；章 id 不变，旧进度与分格缓存继续有效。</summary>
+    private void MigrateSchema()
+    {
+        bool hasBookColumn = ColumnExists("Book", "in_library");
+        bool hasChapterColumn = ColumnExists("Chapter", "is_source");
+        if (hasBookColumn && hasChapterColumn)
+        {
+            using var v = _conn!.CreateCommand();
+            v.CommandText = "PRAGMA user_version=3;";
+            v.ExecuteNonQuery();
+            return;
+        }
+
+        using var tx = _conn!.BeginTransaction();
+        if (!hasBookColumn)
+        {
+            using var a = _conn.CreateCommand();
+            a.Transaction = tx;
+            a.CommandText = "ALTER TABLE Book ADD COLUMN in_library INTEGER NOT NULL DEFAULT 0;";
+            a.ExecuteNonQuery();
+        }
+        if (!hasChapterColumn)
+        {
+            using (var a = _conn.CreateCommand())
+            {
+                a.Transaction = tx;
+                a.CommandText = "ALTER TABLE Chapter ADD COLUMN is_source INTEGER NOT NULL DEFAULT 0;";
+                a.ExecuteNonQuery();
+            }
+            var legacy = new List<(long Id, long BookId)>();
+            using (var q = _conn.CreateCommand())
+            {
+                q.Transaction = tx;
+                q.CommandText = "SELECT id,book_id FROM Chapter;";
+                using var r = q.ExecuteReader();
+                while (r.Read()) legacy.Add((r.GetInt64(0), r.GetInt64(1)));
+            }
+            foreach (var (id, bookId) in legacy)
+            {
+                using var u = _conn.CreateCommand();
+                u.Transaction = tx;
+                u.CommandText = "UPDATE Chapter SET is_source=1, file_path=$p WHERE id=$id;";
+                u.Parameters.AddWithValue("$p", SourceMarker(bookId));
+                u.Parameters.AddWithValue("$id", id);
+                u.ExecuteNonQuery();
+            }
+        }
+        using (var v = _conn.CreateCommand())
+        {
+            v.Transaction = tx;
+            v.CommandText = "PRAGMA user_version=3;";
+            v.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    private bool ColumnExists(string table, string column)
+    {
+        using var q = _conn!.CreateCommand();
+        q.CommandText = $"PRAGMA table_info({table});";
+        using var r = q.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), column, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    private static string SourceMarker(long bookId) =>
+        "\u0001src:" + bookId.ToString(CultureInfo.InvariantCulture);
 
     private void Exec(string sql)
     {
@@ -199,26 +275,32 @@ public sealed class LibraryDb : IDisposable
         lock (_conn)
         {
             var now = DateTime.UtcNow.ToString("O");
-            var title = metaTitle ?? Path.GetFileName(sourcePath);
-            long bookId;
+            string fallback = Directory.Exists(sourcePath)
+                ? LibraryScanner.InLibraryFolderTitle(sourcePath)
+                : Path.GetFileNameWithoutExtension(sourcePath);
+            if (string.IsNullOrWhiteSpace(fallback)) fallback = Path.GetFileName(sourcePath);
+            string title = fallback;
+            long bookId = 0;
+            bool titleMissing = false;
             using (var q = _conn.CreateCommand())
             {
-                q.CommandText = "SELECT id, title FROM Book WHERE root_path=$p";
+                q.CommandText = "SELECT id, title FROM Book WHERE root_path=$p COLLATE NOCASE LIMIT 1;";
                 q.Parameters.AddWithValue("$p", sourcePath);
                 using var r = q.ExecuteReader();
                 if (r.Read())
                 {
                     bookId = r.GetInt64(0);
-                    if (!string.IsNullOrEmpty(metaTitle) && r.IsDBNull(1) && metaTitle is not null)
-                        Exec($"UPDATE Book SET updated_at='{now}' WHERE id={bookId}");
-                }
-                else
-                {
-                    bookId = 0;
+                    if (!r.IsDBNull(1) && !string.IsNullOrWhiteSpace(r.GetString(1))) title = r.GetString(1)!;
+                    else
+                    {
+                        titleMissing = true;
+                        if (!string.IsNullOrWhiteSpace(metaTitle)) title = metaTitle!;
+                    }
                 }
             }
             if (bookId == 0)
             {
+                if (!string.IsNullOrWhiteSpace(metaTitle)) title = metaTitle!;
                 using var ins = _conn.CreateCommand();
                 ins.CommandText = @"INSERT INTO Book(root_path,title,sort_title,created_at,updated_at)
                                     VALUES($p,$t,NULL,$now,$now); SELECT last_insert_rowid();";
@@ -227,41 +309,73 @@ public sealed class LibraryDb : IDisposable
                 ins.Parameters.AddWithValue("$now", now);
                 bookId = (long)(ins.ExecuteScalar() ?? 0L);
             }
-
-            long chapterId;
-            using (var q = _conn.CreateCommand())
-            {
-                q.CommandText = "SELECT id FROM Chapter WHERE book_id=$b AND file_path=$f";
-                q.Parameters.AddWithValue("$b", bookId);
-                q.Parameters.AddWithValue("$f", sourcePath);
-                var got = q.ExecuteScalar();
-                chapterId = got is null ? 0 : (long)got;
-            }
-            if (chapterId == 0)
-            {
-                using var ins = _conn.CreateCommand();
-                ins.CommandText = @"INSERT INTO Chapter(book_id,number,number_label,title,file_path,entry_count,size_bytes,file_fingerprint,sort_key)
-                                    VALUES($b,1,'第1话',$t,$f,$n,$s,$fp,'0001'); SELECT last_insert_rowid();";
-                ins.Parameters.AddWithValue("$b", bookId);
-                ins.Parameters.AddWithValue("$t", Path.GetFileNameWithoutExtension(sourcePath));
-                ins.Parameters.AddWithValue("$f", sourcePath);
-                ins.Parameters.AddWithValue("$n", entryCount);
-                ins.Parameters.AddWithValue("$s", sizeBytes);
-                ins.Parameters.AddWithValue("$fp", (object?)fingerprint ?? DBNull.Value);
-                chapterId = (long)(ins.ExecuteScalar() ?? 0L);
-            }
             else
             {
                 using var upd = _conn.CreateCommand();
-                upd.CommandText = "UPDATE Chapter SET entry_count=$n,size_bytes=$s,file_fingerprint=$fp WHERE id=$id";
-                upd.Parameters.AddWithValue("$n", entryCount);
-                upd.Parameters.AddWithValue("$s", sizeBytes);
-                upd.Parameters.AddWithValue("$fp", (object?)fingerprint ?? DBNull.Value);
-                upd.Parameters.AddWithValue("$id", chapterId);
+                upd.CommandText = titleMissing
+                    ? "UPDATE Book SET title=$t,sort_title=$t,updated_at=$now WHERE id=$id;"
+                    : "UPDATE Book SET updated_at=$now WHERE id=$id;";
+                if (titleMissing)
+                {
+                    upd.Parameters.AddWithValue("$t", title);
+                    upd.Parameters.AddWithValue("$now", now);
+                    upd.Parameters.AddWithValue("$id", bookId);
+                }
+                else
+                {
+                    upd.Parameters.AddWithValue("$now", now);
+                    upd.Parameters.AddWithValue("$id", bookId);
+                }
                 upd.ExecuteNonQuery();
             }
+
+            long chapterId = EnsureSourceChapterUnlocked(bookId, title, entryCount, sizeBytes, fingerprint);
             return (bookId, chapterId, title);
         }
+    }
+
+    /// <summary>取（没有就建）书的隐藏源章。书库阅读时的进度/分格缓存都锚定它，
+    /// 真实章节的增删改不会让源章 id 变化。</summary>
+    public long EnsureSourceChapter(long bookId, string title, int entryCount, long sizeBytes, string? fingerprint)
+    {
+        if (_conn is null) throw new InvalidOperationException("LibraryDb 未打开");
+        lock (_conn) return EnsureSourceChapterUnlocked(bookId, title, entryCount, sizeBytes, fingerprint);
+    }
+
+    private long EnsureSourceChapterUnlocked(long bookId, string title, int entryCount, long sizeBytes, string? fingerprint)
+    {
+        long chapterId = 0;
+        using (var q = _conn!.CreateCommand())
+        {
+            q.CommandText = "SELECT id FROM Chapter WHERE book_id=$b AND is_source=1 ORDER BY id LIMIT 1;";
+            q.Parameters.AddWithValue("$b", bookId);
+            var got = q.ExecuteScalar();
+            chapterId = got is null ? 0 : (long)got;
+        }
+        if (chapterId == 0)
+        {
+            using var ins = _conn.CreateCommand();
+            ins.CommandText = @"INSERT INTO Chapter(book_id,number,number_label,title,file_path,entry_count,size_bytes,file_fingerprint,sort_key,is_source)
+                                VALUES($b,1,NULL,$t,$f,$n,$s,$fp,'0000',1); SELECT last_insert_rowid();";
+            ins.Parameters.AddWithValue("$b", bookId);
+            ins.Parameters.AddWithValue("$t", string.IsNullOrWhiteSpace(title) ? "整本" : title);
+            ins.Parameters.AddWithValue("$f", SourceMarker(bookId));
+            ins.Parameters.AddWithValue("$n", entryCount);
+            ins.Parameters.AddWithValue("$s", sizeBytes);
+            ins.Parameters.AddWithValue("$fp", (object?)fingerprint ?? DBNull.Value);
+            chapterId = (long)(ins.ExecuteScalar() ?? 0L);
+        }
+        else
+        {
+            using var upd = _conn.CreateCommand();
+            upd.CommandText = "UPDATE Chapter SET entry_count=$n,size_bytes=$s,file_fingerprint=$fp WHERE id=$id;";
+            upd.Parameters.AddWithValue("$n", entryCount);
+            upd.Parameters.AddWithValue("$s", sizeBytes);
+            upd.Parameters.AddWithValue("$fp", (object?)fingerprint ?? DBNull.Value);
+            upd.Parameters.AddWithValue("$id", chapterId);
+            upd.ExecuteNonQuery();
+        }
+        return chapterId;
     }
 
     public ProgressSnapshot? LoadProgress(long bookId)
@@ -284,6 +398,447 @@ public sealed class LibraryDb : IDisposable
                 Mode = r.GetInt32(4),
             };
         }
+    }
+
+    // ---------- 阶段 3：书库 ----------
+
+    private sealed class BookBaseRow
+    {
+        public long Id;
+        public string? RootPath;
+        public string? Title;
+        public string? Author;
+        public string? MetaJson;
+        public long? CoverChapterId;
+        public bool InLibrary;
+        public string? ProgressUpdatedAt;
+        public string? HistoryAt;
+        public ProgressSnapshot? Progress;
+    }
+
+    private static string NowIso() => DateTime.UtcNow.ToString("O");
+
+    private static DateTime? ParseDbTime(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        return DateTime.TryParse(text, CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind, out var dt) ? dt : null;
+    }
+
+    private static LibraryBookRow ReadBookRow(SqliteDataReader r) => new()
+    {
+        Id = r.GetInt64(0),
+        RootPath = r.IsDBNull(1) ? null : r.GetString(1),
+        Title = r.IsDBNull(2) ? "" : r.GetString(2),
+        Author = r.IsDBNull(3) ? null : r.GetString(3),
+        MetaJson = r.IsDBNull(4) ? null : r.GetString(4),
+        CoverChapterId = r.IsDBNull(5) ? null : r.GetInt64(5),
+        InLibrary = !r.IsDBNull(6) && r.GetInt64(6) != 0,
+        CreatedAt = r.IsDBNull(7) ? null : r.GetString(7),
+        UpdatedAt = r.IsDBNull(8) ? null : r.GetString(8),
+    };
+
+    private const string BookRowSelect =
+        "SELECT id,root_path,title,author,meta_json,cover_chapter_id,in_library,created_at,updated_at FROM Book";
+
+    public LibraryBookRow? FindBookByRootPath(string rootPath)
+    {
+        if (_conn is null) return null;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = BookRowSelect + " WHERE root_path=$p COLLATE NOCASE LIMIT 1;";
+            q.Parameters.AddWithValue("$p", rootPath);
+            using var r = q.ExecuteReader();
+            return r.Read() ? ReadBookRow(r) : null;
+        }
+    }
+
+    public LibraryBookRow? GetBook(long bookId)
+    {
+        if (_conn is null) return null;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = BookRowSelect + " WHERE id=$id LIMIT 1;";
+            q.Parameters.AddWithValue("$id", bookId);
+            using var r = q.ExecuteReader();
+            return r.Read() ? ReadBookRow(r) : null;
+        }
+    }
+
+    /// <summary>新建一本"手工入库"（in_library=1）的书。rootPath 可为 null（多压缩包拼的无目录书）。</summary>
+    public long CreateLibraryBook(string? rootPath, string title, string? author, string? metaJson, bool inLibrary = true)
+    {
+        if (_conn is null) throw new InvalidOperationException("LibraryDb 未打开");
+        lock (_conn)
+        {
+            var now = NowIso();
+            string finalTitle = string.IsNullOrWhiteSpace(title) ? "未命名" : title.Trim();
+            using var ins = _conn.CreateCommand();
+            ins.CommandText = @"INSERT INTO Book(root_path,title,sort_title,author,meta_json,created_at,updated_at,in_library)
+                                VALUES($p,$t,$t,$a,$m,$now,$now,$inlib); SELECT last_insert_rowid();";
+            ins.Parameters.AddWithValue("$p", (object?)rootPath ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$t", finalTitle);
+            ins.Parameters.AddWithValue("$a", (object?)author ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$m", (object?)metaJson ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$now", now);
+            ins.Parameters.AddWithValue("$inlib", inLibrary ? 1 : 0);
+            return (long)(ins.ExecuteScalar() ?? 0L);
+        }
+    }
+
+    public void UpdateBookInfo(long bookId, string title, string? author, string? metaJson)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = @"UPDATE Book SET title=$t,sort_title=$t,author=$a,meta_json=$m,updated_at=$now
+                                WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$t", title);
+            cmd.Parameters.AddWithValue("$a", (object?)author ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$m", (object?)metaJson ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$now", NowIso());
+            cmd.Parameters.AddWithValue("$id", bookId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void MarkBookInLibrary(long bookId)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE Book SET in_library=1, updated_at=$now WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$now", NowIso());
+            cmd.Parameters.AddWithValue("$id", bookId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>某个真实章是否已属于书库里的书（手工多选压缩包时查重用）。0=不在书库。</summary>
+    public long FindLibraryBookContainingChapter(string filePath)
+    {
+        if (_conn is null) return 0;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = @"SELECT b.id FROM Chapter c JOIN Book b ON b.id=c.book_id
+                                WHERE c.is_source=0 AND b.in_library=1 AND c.file_path=$p COLLATE NOCASE LIMIT 1;";
+            q.Parameters.AddWithValue("$p", filePath);
+            var got = q.ExecuteScalar();
+            return got is null || got is DBNull ? 0 : (long)got;
+        }
+    }
+
+    /// <summary>把扫描出来的有序章节同步进 Chapter（is_source=0）：按路径 upsert（保留旧章 id），
+    /// 删除本次扫描不再存在的章；再把 cover_chapter_id 指向第一章。返回第一章 id。</summary>
+    public long SyncLibraryChapters(long bookId, IReadOnlyList<ScannedChapter> chapters)
+    {
+        if (_conn is null) throw new InvalidOperationException("LibraryDb 未打开");
+        if (chapters.Count == 0) throw new InvalidOperationException("没有可入库的章节");
+        lock (_conn)
+        {
+            using var tx = _conn.BeginTransaction();
+            try
+            {
+                var existing = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                using (var q = _conn.CreateCommand())
+                {
+                    q.Transaction = tx;
+                    q.CommandText = "SELECT id,file_path FROM Chapter WHERE book_id=$b AND is_source=0;";
+                    q.Parameters.AddWithValue("$b", bookId);
+                    using var r = q.ExecuteReader();
+                    while (r.Read()) existing[r.GetString(1)] = r.GetInt64(0);
+                }
+
+                long sourceId;
+                using (var q = _conn.CreateCommand())
+                {
+                    q.Transaction = tx;
+                    q.CommandText = "SELECT id FROM Chapter WHERE book_id=$b AND is_source=1 ORDER BY id LIMIT 1;";
+                    q.Parameters.AddWithValue("$b", bookId);
+                    var got = q.ExecuteScalar();
+                    sourceId = got is null || got is DBNull ? 0 : (long)got;
+                }
+
+                int order = 1;
+                foreach (var ch in chapters)
+                {
+                    string sortKey = order.ToString("D8", CultureInfo.InvariantCulture);
+                    order++;
+                    if (existing.Remove(ch.FilePath, out long id))
+                    {
+                        using var upd = _conn.CreateCommand();
+                        upd.Transaction = tx;
+                        upd.CommandText = @"UPDATE Chapter SET number=$n,number_label=$l,title=$t,file_path=$f,
+                                              entry_count=$e,size_bytes=$s,file_fingerprint=$fp,sort_key=$k,is_source=0
+                                            WHERE id=$id;";
+                        upd.Parameters.AddWithValue("$id", id);
+                        BindScannedChapter(upd, ch, sortKey);
+                        upd.ExecuteNonQuery();
+                    }
+                    else
+                    {
+                        using var ins = _conn.CreateCommand();
+                        ins.Transaction = tx;
+                        ins.CommandText = @"INSERT INTO Chapter(book_id,number,number_label,title,file_path,
+                                              entry_count,size_bytes,file_fingerprint,sort_key,is_source)
+                                            VALUES($b,$n,$l,$t,$f,$e,$s,$fp,$k,0);";
+                        ins.Parameters.AddWithValue("$b", bookId);
+                        BindScannedChapter(ins, ch, sortKey);
+                        ins.ExecuteNonQuery();
+                    }
+                }
+
+                foreach (var (_, id) in existing)
+                {
+                    if (sourceId != 0)
+                    {
+                        using var fix = _conn.CreateCommand();
+                        fix.Transaction = tx;
+                        fix.CommandText = "UPDATE ReadProgress SET chapter_id=$src WHERE book_id=$b AND chapter_id=$old;";
+                        fix.Parameters.AddWithValue("$src", sourceId);
+                        fix.Parameters.AddWithValue("$b", bookId);
+                        fix.Parameters.AddWithValue("$old", id);
+                        fix.ExecuteNonQuery();
+                    }
+                    using var del = _conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM Chapter WHERE id=$id;";
+                    del.Parameters.AddWithValue("$id", id);
+                    del.ExecuteNonQuery();
+                }
+
+                long firstId;
+                using (var q = _conn.CreateCommand())
+                {
+                    q.Transaction = tx;
+                    q.CommandText = @"SELECT id FROM Chapter WHERE book_id=$b AND is_source=0
+                                      ORDER BY sort_key,id LIMIT 1;";
+                    q.Parameters.AddWithValue("$b", bookId);
+                    var got = q.ExecuteScalar();
+                    firstId = got is null || got is DBNull ? 0 : (long)got;
+                }
+                using (var upd = _conn.CreateCommand())
+                {
+                    upd.Transaction = tx;
+                    upd.CommandText = "UPDATE Book SET cover_chapter_id=$c, updated_at=$now WHERE id=$b;";
+                    upd.Parameters.AddWithValue("$c", firstId == 0 ? (object)DBNull.Value : firstId);
+                    upd.Parameters.AddWithValue("$now", NowIso());
+                    upd.Parameters.AddWithValue("$b", bookId);
+                    upd.ExecuteNonQuery();
+                }
+                tx.Commit();
+                return firstId;
+            }
+            catch
+            {
+                try { tx.Rollback(); } catch { }
+                throw;
+            }
+        }
+    }
+
+    private static void BindScannedChapter(SqliteCommand cmd, ScannedChapter ch, string sortKey)
+    {
+        cmd.Parameters.AddWithValue("$n", ch.Number.HasValue ? (object)ch.Number.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("$l", (object?)ch.NumberLabel ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$t", ch.Title);
+        cmd.Parameters.AddWithValue("$f", ch.FilePath);
+        cmd.Parameters.AddWithValue("$e", ch.EntryCount);
+        cmd.Parameters.AddWithValue("$s", ch.SizeBytes);
+        cmd.Parameters.AddWithValue("$fp", (object?)ch.FileFingerprint ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$k", sortKey);
+    }
+
+    public long GetSourceChapterId(long bookId)
+    {
+        if (_conn is null) return 0;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = "SELECT id FROM Chapter WHERE book_id=$b AND is_source=1 ORDER BY id LIMIT 1;";
+            q.Parameters.AddWithValue("$b", bookId);
+            var got = q.ExecuteScalar();
+            return got is null || got is DBNull ? 0 : (long)got;
+        }
+    }
+
+    private List<LibraryChapterInfo> LoadChaptersUnlocked(long bookId, bool includeSource)
+    {
+        var list = new List<LibraryChapterInfo>();
+        using var q = _conn!.CreateCommand();
+        q.CommandText = @"SELECT id,book_id,number,number_label,title,file_path,entry_count,size_bytes,
+                                file_fingerprint,sort_key,is_source
+                          FROM Chapter WHERE book_id=$b " + (includeSource ? "" : "AND is_source=0 ") +
+                        "ORDER BY is_source,sort_key,id;";
+        q.Parameters.AddWithValue("$b", bookId);
+        using var r = q.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new LibraryChapterInfo
+            {
+                Id = r.GetInt64(0),
+                BookId = r.GetInt64(1),
+                Number = r.IsDBNull(2) ? null : r.GetDouble(2),
+                NumberLabel = r.IsDBNull(3) ? null : r.GetString(3),
+                Title = r.IsDBNull(4) ? "" : r.GetString(4),
+                FilePath = r.GetString(5),
+                EntryCount = r.IsDBNull(6) ? 0 : r.GetInt32(6),
+                SizeBytes = r.IsDBNull(7) ? 0 : r.GetInt64(7),
+                FileFingerprint = r.IsDBNull(8) ? null : r.GetString(8),
+                SortKey = r.IsDBNull(9) ? null : r.GetString(9),
+                IsSource = !r.IsDBNull(10) && r.GetInt64(10) != 0,
+            });
+        }
+        return list;
+    }
+
+    public List<LibraryChapterInfo> GetLibraryChapters(long bookId, bool includeSource = false)
+    {
+        if (_conn is null) return new List<LibraryChapterInfo>();
+        lock (_conn) return LoadChaptersUnlocked(bookId, includeSource);
+    }
+
+    public List<LibraryBookInfo> ListLibraryBooks()
+    {
+        if (_conn is null) return new List<LibraryBookInfo>();
+        lock (_conn) return LoadLibraryBooksUnlocked(null);
+    }
+
+    public LibraryBookInfo? GetLibraryBook(long bookId)
+    {
+        if (_conn is null) return null;
+        lock (_conn) return LoadLibraryBooksUnlocked(bookId).FirstOrDefault();
+    }
+
+    /// <summary>读书库列表（含每本书的当前章推导与最近进度）。书籍、章节量级是个人收藏，
+    /// 用主查询+逐书章查询换取代码简单；这些查询都在后台线程调用。</summary>
+    private List<LibraryBookInfo> LoadLibraryBooksUnlocked(long? onlyBookId)
+    {
+        var bases = new List<BookBaseRow>();
+        using (var q = _conn!.CreateCommand())
+        {
+            q.CommandText = $@"SELECT b.id,b.root_path,b.title,b.author,b.meta_json,b.cover_chapter_id,b.in_library,
+                                      p.chapter_id,p.page_index,p.canvas_offset_px,p.zoom_scale,p.mode,p.updated_at,
+                                      h.last_read_at
+                               FROM Book b
+                               LEFT JOIN ReadProgress p ON p.book_id=b.id
+                               LEFT JOIN ReadHistory h ON h.book_id=b.id
+                               WHERE b.in_library=1 {(onlyBookId.HasValue ? "AND b.id=$id" : "")}
+                               ORDER BY COALESCE(h.last_read_at,p.updated_at,b.updated_at) DESC, b.id DESC;";
+            if (onlyBookId.HasValue) q.Parameters.AddWithValue("$id", onlyBookId.Value);
+            using var r = q.ExecuteReader();
+            while (r.Read())
+            {
+                var baseRow = new BookBaseRow
+                {
+                    Id = r.GetInt64(0),
+                    RootPath = r.IsDBNull(1) ? null : r.GetString(1),
+                    Title = r.IsDBNull(2) ? null : r.GetString(2),
+                    Author = r.IsDBNull(3) ? null : r.GetString(3),
+                    MetaJson = r.IsDBNull(4) ? null : r.GetString(4),
+                    CoverChapterId = r.IsDBNull(5) ? null : r.GetInt64(5),
+                    InLibrary = !r.IsDBNull(6) && r.GetInt64(6) != 0,
+                    ProgressUpdatedAt = r.IsDBNull(12) ? null : r.GetString(12),
+                    HistoryAt = r.IsDBNull(13) ? null : r.GetString(13),
+                };
+                if (!r.IsDBNull(8))
+                {
+                    baseRow.Progress = new ProgressSnapshot
+                    {
+                        BookId = baseRow.Id,
+                        ChapterId = r.IsDBNull(7) ? 0 : r.GetInt64(7),
+                        PageIndex = r.GetInt32(8),
+                        CanvasOffsetPx = (float)r.GetDouble(9),
+                        ZoomScale = (float)r.GetDouble(10),
+                        Mode = r.GetInt32(11),
+                    };
+                }
+                bases.Add(baseRow);
+            }
+        }
+
+        var result = new List<LibraryBookInfo>(bases.Count);
+        foreach (var b in bases)
+        {
+            var chapters = LoadChaptersUnlocked(b.Id, includeSource: false);
+            string title = !string.IsNullOrWhiteSpace(b.Title) ? b.Title!.Trim() : "未命名";
+            if (title == "未命名" && !string.IsNullOrWhiteSpace(b.RootPath))
+            {
+                try
+                {
+                    string fallback = File.Exists(b.RootPath) || Directory.Exists(b.RootPath)
+                        ? LibraryScanner.InLibraryFolderTitle(b.RootPath)
+                        : Path.GetFileName(Path.TrimEndingDirectorySeparator(b.RootPath!));
+                    if (!string.IsNullOrWhiteSpace(fallback)) title = fallback;
+                }
+                catch { }
+            }
+
+            long currentId = 0;
+            string currentLabel = "";
+            int currentPage = 0, currentPages = 0;
+            if (b.Progress is not null)
+            {
+                int remaining = Math.Max(0, b.Progress.PageIndex);
+                LibraryChapterInfo? hit = null;
+                bool beyond = false;
+                foreach (var c in chapters)
+                {
+                    int count = Math.Max(0, c.EntryCount);
+                    if (remaining < count)
+                    {
+                        hit = c;
+                        currentPage = remaining + 1;
+                        break;
+                    }
+                    remaining -= count;
+                }
+                if (hit is null)
+                {
+                    beyond = true;
+                    hit = chapters.LastOrDefault(c => c.EntryCount > 0) ?? chapters.LastOrDefault();
+                }
+                if (hit is not null)
+                {
+                    currentId = hit.Id;
+                    currentLabel = hit.Label;
+                    currentPages = Math.Max(0, hit.EntryCount);
+                    if (beyond) currentPage = currentPages > 0 ? currentPages : Math.Max(1, remaining + 1);
+                    b.Progress.ChapterId = currentId;
+                    b.Progress.ChapterLabel = currentLabel;
+                }
+                else
+                {
+                    currentPage = b.Progress.PageIndex + 1;
+                }
+                b.Progress.Title = title;
+            }
+
+            var meta = LibraryMeta.FromJson(b.MetaJson);
+            result.Add(new LibraryBookInfo
+            {
+                Id = b.Id,
+                RootPath = b.RootPath,
+                Title = title,
+                Author = string.IsNullOrWhiteSpace(b.Author) ? null : b.Author,
+                Meta = meta,
+                InLibrary = b.InLibrary,
+                CoverChapterId = b.CoverChapterId,
+                Progress = b.Progress,
+                LastReadAt = ParseDbTime(b.HistoryAt) ?? ParseDbTime(b.ProgressUpdatedAt),
+                ChapterCount = chapters.Count,
+                CurrentChapterId = currentId,
+                CurrentChapterLabel = currentLabel,
+                CurrentPage = currentPage,
+                CurrentChapterPages = currentPages,
+            });
+        }
+        return result;
     }
 
     // ---------- 自动分格缓存 ----------

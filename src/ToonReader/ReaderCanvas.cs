@@ -86,6 +86,7 @@ public sealed class ReaderCanvas : IDisposable
     // 进度持久化（DB 读写全在后台线程，画布只推快照）
     private LibraryDb? _db;
     private long _bookId, _chapterId;
+    private Func<int, long>? _chapterIdForPage;   // 书库多章书：按页映射回真实章节 id
     private string _bookKey = "";        // 缩放记忆的键（整本书 = 所在目录）
     private int _pendingRestorePage = -1;       // 待恢复的页（-1 = 无）
     private float _pendingRestoreLocal;         // 待恢复的页内纵向偏移
@@ -659,7 +660,8 @@ public sealed class ReaderCanvas : IDisposable
 
     // ---------- 打开源 ----------
 
-    public void SetProvider(IPageProvider provider, LibraryDb? db = null, long bookId = 0, long chapterId = 0, ProgressSnapshot? progress = null)
+    public void SetProvider(IPageProvider provider, LibraryDb? db = null, long bookId = 0, long chapterId = 0,
+        ProgressSnapshot? progress = null, Func<int, long>? chapterIdForPage = null)
     {
         SaveProgressNow();   // 换书前把上一本的进度落盘
         _panelMode = false; _panels.Clear(); _panelCursor = 0; _panelSnapshot = null;
@@ -674,7 +676,7 @@ public sealed class ReaderCanvas : IDisposable
         }
         _provider?.Dispose();
         _provider = provider;
-        _db = db; _bookId = bookId; _chapterId = chapterId;
+        _db = db; _bookId = bookId; _chapterId = chapterId; _chapterIdForPage = chapterIdForPage;
         _offset = 0; _scrollTarget = 0; _zoom = 1; _hx0 = 0;
         _layoutVer = -1;
         _openT = _clock.Elapsed.TotalMilliseconds;
@@ -757,7 +759,7 @@ public sealed class ReaderCanvas : IDisposable
             _db.PostProgress(new ProgressSnapshot
             {
                 BookId = _bookId,
-                ChapterId = _chapterId,
+                ChapterId = ChapterIdForPage(slice.PageIndex),
                 PageIndex = slice.PageIndex,
                 // 存格首在该页世界坐标中的位置：重开时据此落回同一格
                 CanvasOffsetPx = Math.Max(0f, slice.Y0 * worldH),
@@ -770,12 +772,23 @@ public sealed class ReaderCanvas : IDisposable
         _db.PostProgress(new ProgressSnapshot
         {
             BookId = _bookId,
-            ChapterId = _chapterId,
+            ChapterId = ChapterIdForPage(page),
             PageIndex = page,
             CanvasOffsetPx = Math.Max(0f, local),
             ZoomScale = _zoom,
             Mode = _readMode,
         });
+    }
+
+    private long ChapterIdForPage(int page)
+    {
+        if (_chapterIdForPage is null) return _chapterId;
+        try
+        {
+            long id = _chapterIdForPage(page);
+            return id != 0 ? id : _chapterId;
+        }
+        catch { return _chapterId; }
     }
 
     /// <summary>切书/退出时：缩放写 settings.json（人可读备份）+ 进度立即落盘。</summary>
@@ -2087,7 +2100,6 @@ internal static class Win32
     [System.Runtime.InteropServices.DllImport("gdi32.dll")]
     public static extern int GetDIBits(IntPtr hdc, IntPtr bmp, uint start, uint lines, byte[]? bits, ref BITMAPINFOHEADER bi, uint usage);
 }
-
 
 
 

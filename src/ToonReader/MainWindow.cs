@@ -38,6 +38,28 @@ public sealed class MainWindow : Window
     private bool _fullScreen;
     private IntPtr _hwnd;
 
+    // 阶段 2：自动分格
+    private string? _sourcePath;
+    private string _sourceFingerprint = "";
+    private long _sourceChapterId;
+    private int _panelGen;
+    private bool _panelRunning;
+    private PanelAnalysisResult? _panelReady;
+    private System.Threading.CancellationTokenSource? _panelCts;
+    // 下次打开时自动进入分格（读过 PanelModeDecision=2），等布局/续读位置落定后再切
+    private PanelAnalysisResult? _pendingAutoPanel;
+    private string _pendingAutoFp = "";
+    private long _pendingAutoChapter;
+    private int _autoPanelTries;
+    private Border? _panelCard;
+    private TextBlock? _panelCardTitle;
+    private TextBlock? _panelCardDetail;
+    private ProgressBar? _panelProgress;
+    private StackPanel? _panelCardButtons;
+    private Button? _panelAutoButton;
+    private Button? _panelRestoreButton;
+    private Button? _settingsClearPanelButton;
+
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct WinPoint { public int X, Y; }
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
@@ -117,6 +139,7 @@ public sealed class MainWindow : Window
         BuildMenu();
         BuildBottomBar();
         BuildZoomPopup();
+        BuildPanelCard();
 
         DockPanel.SetDock(_menu, Dock.Top);
         _root.Children.Add(_menu);
@@ -162,7 +185,11 @@ public sealed class MainWindow : Window
             if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
                 OpenPath(files[0]);
         };
-        Closing += (s, e) => { Log.W(_canvas.ExitSummary()); _canvas.Dispose(); _db?.Dispose(); };
+        Closing += (s, e) =>
+        {
+            try { _panelCts?.Cancel(); } catch { }
+            Log.W(_canvas.ExitSummary()); _canvas.Dispose(); _db?.Dispose();
+        };
 
         // Loaded 优先级（高于渲染）：渲染循环满载时 Background 级会饿死（首轮回归实测踩中）；
         // Tick 里顺带 InvalidateVisual，兜底唤醒后台解码完成后的重绘（空闲跳绘模式下合成停摆）
@@ -173,6 +200,7 @@ public sealed class MainWindow : Window
             _canvas.SampleFps(0.4);
             if (_hudVisible) _hud.Text = _canvas.Hud();
             UpdateProgressUi();
+            TryAutoEnterPanel();
             _canvas.WakePublic();
         };
         _hudTimer.Start();
@@ -194,8 +222,14 @@ public sealed class MainWindow : Window
         _canvas.AutoCloseAfterSec = opts.AutoCloseSec;
         _canvas.RequestClose += () =>
         {
-            Log.W($"autoclose 看门狗关窗（{opts.AutoCloseSec}s）");
-            Close();
+            // 看门狗在 CompositionTarget.Rendering 回调里触发；同步 Close 会立刻 Dispose 画布，
+            // Frame 返回后还会继续访问已释放的 D2D/纹理（日志里出现退出阶段的"渲染异常"）。
+            // 延后到下一轮 Dispatcher 关窗，确保当前帧先完整返回。
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                Log.W($"autoclose 看门狗关窗（{opts.AutoCloseSec}s）");
+                Close();
+            }));
         };
 
         if (opts.UiSnapshotSec >= 0 && opts.UiSnapshotPath is { Length: > 0 } snapPath)
@@ -291,6 +325,9 @@ public sealed class MainWindow : Window
         view.Items.Add(new Separator());
         view.Items.Add(Mi("双页右开切换", "Ctrl+T", () => { _canvas.SetReadMode(_canvas.ReadMode, !_canvas.Rtl); SyncModeChecks(); }));
         view.Items.Add(new Separator());
+        view.Items.Add(Mi("自动分格（分析当前内容）", "Ctrl+G", () => AnalyzePanels()));
+        view.Items.Add(Mi("恢复原样（退出分格）", "Esc", RestoreFromPanelMode));
+        view.Items.Add(new Separator());
         view.Items.Add(Mi("回到开头", "Home", () => _canvas.JumpToFraction(0)));
         view.Items.Add(Mi("跳到结尾", "End", () => _canvas.JumpToFraction(1)));
         view.Items.Add(new Separator());
@@ -300,7 +337,7 @@ public sealed class MainWindow : Window
         view.Items.Add(Mi("全屏切换", "F11", ToggleFullScreen));
 
         var zoom = new MenuItem { Header = "缩放(_Z)" };
-        zoom.Items.Add(Mi("适合宽度（100%）", "Ctrl+0", () => { _canvas.ZoomFitWidth(); UpdateZoomUi(); }));
+        zoom.Items.Add(Mi("适合宽度", "Ctrl+0", () => { _canvas.ZoomFitWidth(); UpdateZoomUi(); }));
         zoom.Items.Add(Mi("适合高度", "Ctrl+9", () => { _canvas.ZoomFitHeight(); UpdateZoomUi(); }));
         zoom.Items.Add(Mi("适合页面", "Ctrl+8", () => { _canvas.ZoomFitPage(); UpdateZoomUi(); }));
         zoom.Items.Add(new Separator());
@@ -310,6 +347,7 @@ public sealed class MainWindow : Window
 
         var settings = new MenuItem { Header = "设置(_S)" };
         settings.Items.Add(Mi("阅读设置…", "F2", ToggleSettings));
+        settings.Items.Add(Mi("清除自动分格缓存（重新分析）", null, ClearPanelCaches));
 
         var help = new MenuItem { Header = "帮助(_H)" };
         help.Items.Add(Mi("使用说明", "F1", ShowHelp));
@@ -359,17 +397,42 @@ public sealed class MainWindow : Window
             FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(12, 0, 4, 0),
-            MinWidth = 96,
+            MinWidth = 175,
             TextAlignment = TextAlignment.Right,
         };
+
+        _panelAutoButton = new Button
+        {
+            Content = "自动分格",
+            Style = DarkButtonStyle(),
+            ToolTip = "分析当前打开内容的画面间隙，按格逐屏阅读（Ctrl+G）",
+            Margin = new Thickness(10, 0, 0, 0),
+            Padding = new Thickness(10, 3, 10, 3),
+            IsEnabled = false,
+        };
+        _panelAutoButton.Click += (s, e) => AnalyzePanels();
+        _panelRestoreButton = new Button
+        {
+            Content = "恢复原样",
+            Style = DarkButtonStyle(),
+            ToolTip = "退出分格并按进入前的缩放/模式/位置恢复（Esc）",
+            Margin = new Thickness(10, 0, 0, 0),
+            Padding = new Thickness(10, 3, 10, 3),
+            Visibility = Visibility.Collapsed,
+        };
+        _panelRestoreButton.Click += (s, e) => RestoreFromPanelMode();
 
         var row = new Grid();
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(_zoomLabel, 0); row.Children.Add(_zoomLabel);
         Grid.SetColumn(_progressSlider, 1); row.Children.Add(_progressSlider);
         Grid.SetColumn(_pageLabel, 2); row.Children.Add(_pageLabel);
+        Grid.SetColumn(_panelAutoButton, 3); row.Children.Add(_panelAutoButton);
+        Grid.SetColumn(_panelRestoreButton, 4); row.Children.Add(_panelRestoreButton);
 
         _bottomBar = new Border
         {
@@ -458,12 +521,12 @@ public sealed class MainWindow : Window
         Grid.SetColumn(ok, 1); line.Children.Add(ok);
         panel.Children.Add(line);
 
-        panel.Children.Add(new TextBlock { Text = $"（{ReaderCanvas.ZoomMin*100:F0} ~ {ReaderCanvas.ZoomMax*100:F0} 之间，100 = 适合宽度）", FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(0x9A, 0xA0, 0xAC)), Margin = new Thickness(0, 4, 0, 8) });
+        panel.Children.Add(new TextBlock { Text = $"（{ReaderCanvas.ZoomMin*100:F0} ~ {ReaderCanvas.ZoomMax*100:F0} 之间，100 = 默认适配：条漫适宽 / 页漫适页）", FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(0x9A, 0xA0, 0xAC)), Margin = new Thickness(0, 4, 0, 8) });
 
         void AddPreset(string label, Action act)
         {
             var b = new Button { Content = label, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 3, 0, 0), Padding = new Thickness(6, 4, 6, 4), FontSize = 13 };
-            b.Click += (s, e) => { act(); UpdateZoomUi(); };
+            b.Click += (s, e) => { act(); UpdateZoomUi(); CloseZoomPopup(); };
             panel.Children.Add(b);
         }
         AddPreset("适合宽度（撑满左右）", () => _canvas.ZoomFitWidth());
@@ -478,14 +541,395 @@ public sealed class MainWindow : Window
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(14),
-            HorizontalAlignment = HorizontalAlignment.Right,
+            // 弹层跟着触发点（左下角缩放百分比）出现，不再跑到屏幕另一侧
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 20, 64),
+            Margin = new Thickness(16, 0, 0, 64),
             Visibility = Visibility.Collapsed,
             Child = panel,
         };
         _stage.Children.Add(_zoomPopup);
         ApplyDarkChrome(panel);
+    }
+
+    // ================= 阶段 2：自动分格（分析/提示/缓存/恢复） =================
+
+    private void BuildPanelCard()
+    {
+        _panelCardTitle = new TextBlock
+        {
+            Text = "自动分格",
+            Foreground = Brushes.WhiteSmoke,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 8),
+        };
+        _panelProgress = new ProgressBar
+        {
+            Height = 6,
+            Minimum = 0,
+            Maximum = 1,
+            Margin = new Thickness(0, 0, 0, 8),
+            Foreground = new SolidColorBrush(Color.FromRgb(0x5A, 0xA9, 0xFF)),
+            Background = new SolidColorBrush(Color.FromRgb(0x2B, 0x31, 0x3D)),
+            Visibility = Visibility.Collapsed,
+        };
+        _panelCardDetail = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.FromRgb(0xC8, 0xCC, 0xD4)),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            LineHeight = 19,
+        };
+        _panelCardButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0),
+        };
+
+        var stack = new StackPanel { Width = 330 };
+        stack.Children.Add(_panelCardTitle);
+        stack.Children.Add(_panelProgress);
+        stack.Children.Add(_panelCardDetail);
+        stack.Children.Add(_panelCardButtons);
+
+        _panelCard = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xF7, 0x14, 0x16, 0x1C)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0xFF, 0x3A, 0x6E, 0xA5)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 16, 18, 0),
+            Visibility = Visibility.Collapsed,
+            Child = stack,
+        };
+        _stage.Children.Add(_panelCard);
+        ApplyDarkChrome(stack);
+    }
+
+    private Button PanelCardButton(string text, Action act)
+    {
+        var b = new Button
+        {
+            Content = text,
+            Style = DarkButtonStyle(),
+            Margin = new Thickness(8, 0, 0, 0),
+            Padding = new Thickness(12, 4, 12, 4),
+        };
+        b.Click += (s, e) => act();
+        return b;
+    }
+
+    private void ShowPanelProgress(int done, int total)
+    {
+        if (_panelCard is null) return;
+        _panelCard.Visibility = Visibility.Visible;
+        _panelCardButtons!.Children.Clear();
+        _panelCardButtons.Visibility = Visibility.Collapsed;
+        _panelCardTitle!.Text = "自动分格 · 正在分析";
+        _panelProgress!.Visibility = Visibility.Visible;
+        _panelProgress.IsIndeterminate = total <= 0;
+        _panelProgress.Maximum = Math.Max(1, total);
+        _panelProgress.Value = Math.Clamp(done, 0, Math.Max(1, total));
+        _panelCardDetail!.Text = total <= 0
+            ? "正在读取当前打开内容的页面…\n分析在后台进行，可继续阅读；切换文件会取消本次分析。"
+            : $"已分析 {done} / {total} 张…\n分析在后台进行，可继续阅读；切换文件会取消本次分析。";
+    }
+
+    private void ShowPanelNotice(PanelAnalysisResult result)
+    {
+        if (_panelCard is null) return;
+        var s = result.Summary;
+        bool good = s.PanelCount > 0 && s.DetectionRate >= 0.6;
+        _panelCard.Visibility = Visibility.Visible;
+        _panelProgress!.Visibility = Visibility.Collapsed;
+        _panelCardButtons!.Children.Clear();
+        _panelCardButtons.Visibility = Visibility.Visible;
+        if (good)
+        {
+            _panelCardTitle!.Text = $"检测到 {s.PanelCount} 个分格";
+            _panelCardDetail!.Text =
+                $"间隙检出率 {s.DetectionRate * 100:F0}%，有内容画面约 {s.Coverage * 100:F0}%。\n" +
+                "启用后每格完整显示在同一屏，滚轮/翻页键逐格切换；Esc 或“恢复原样”可随时返回进入前的状态。";
+            _panelCardButtons.Children.Add(PanelCardButton("启用", () => EnterPanelModeFromResult(result, true)));
+            _panelCardButtons.Children.Add(PanelCardButton("忽略", () =>
+            {
+                SetPanelDecision(3);
+                HidePanelCard();
+            }));
+        }
+        else
+        {
+            _panelCardTitle!.Text = "自动分格效果可能不佳";
+            _panelCardDetail!.Text =
+                $"间隙检出率 {s.DetectionRate * 100:F0}%，有内容画面约 {s.Coverage * 100:F0}%。\n" +
+                "画面间隙不明显，继续按连续滚动阅读即可；本次结果已记录，后续不再自动询问。";
+            _panelCardButtons.Children.Add(PanelCardButton("知道了", HidePanelCard));
+        }
+    }
+
+    private void ShowPanelError(string message)
+    {
+        if (_panelCard is null) return;
+        _panelCard.Visibility = Visibility.Visible;
+        _panelProgress!.Visibility = Visibility.Collapsed;
+        _panelCardTitle!.Text = "自动分格失败";
+        _panelCardDetail!.Text = message;
+        _panelCardButtons!.Children.Clear();
+        _panelCardButtons.Visibility = Visibility.Visible;
+        _panelCardButtons.Children.Add(PanelCardButton("知道了", HidePanelCard));
+    }
+
+    private void HidePanelCard()
+    {
+        if (_panelCard is not null) _panelCard.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>源指纹：单文件用长度+修改时间；文件夹用文件数/总大小/最新修改时间。
+    /// 源变化后 PanelCache 的指纹不匹配，会自动重新分析。</summary>
+    private static string SourceFingerprint(string path)
+    {
+        if (File.Exists(path))
+        {
+            var fi = new FileInfo(path);
+            return $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}";
+        }
+        var di = new DirectoryInfo(path);
+        long bytes = 0, maxTicks = 0;
+        int count = 0;
+        foreach (var f in di.EnumerateFiles("*", SearchOption.AllDirectories))
+        {
+            count++;
+            bytes += f.Length;
+            if (f.LastWriteTimeUtc.Ticks > maxTicks) maxTicks = f.LastWriteTimeUtc.Ticks;
+        }
+        return $"dir:{count}:{bytes}:{maxTicks}";
+    }
+
+    private void CancelPanelAnalysis(bool hideCard = true)
+    {
+        _panelGen++;
+        try { _panelCts?.Cancel(); } catch { }
+        _panelCts = null;
+        _panelRunning = false;
+        _pendingAutoPanel = null;
+        if (hideCard) HidePanelCard();
+        if (_panelAutoButton is not null)
+            _panelAutoButton.IsEnabled = !_canvas.IsPanelMode && !string.IsNullOrEmpty(_sourcePath);
+    }
+
+    private void AnalyzePanels(bool restorePanelAfterRescan = false)
+    {
+        if (string.IsNullOrWhiteSpace(_sourcePath))
+        {
+            ShowPanelError("还没有打开漫画文件或文件夹。");
+            return;
+        }
+        if (_panelRunning) return;
+        if (_sourceChapterId == 0 || _db is null)
+        {
+            ShowPanelError("当前内容尚未建立阅读记录，无法保存分析结果，请重新打开后再试。");
+            return;
+        }
+
+        // 缓存命中：不重复分析。决定为“已启用”时直接进入；其余情况只展示上次结论，
+        // 用户已经“忽略”过的，也只有在主动点击“自动分格”时才再次询问。
+        PanelCacheRecord? cache = null;
+        try { cache = _db.LoadPanelCache(_sourceChapterId, _sourceFingerprint); }
+        catch (Exception ex) { Log.W($"读取分格缓存失败：{ex.Message}"); }
+        if (cache is not null && cache.NeedsRescan)
+            Log.W("分格缓存由旧检测算法生成，忽略旧间隙并重新分析");
+        if (cache is not null && !cache.NeedsRescan && cache.Pages.Count == _canvas.PageCount)
+        {
+            var cached = PanelAnalyzer.BuildResult(_sourceFingerprint, cache.Pages);
+            if (cached.Panels.Count > 0)
+            {
+                _panelReady = cached;
+                if (cache.Decision == 2)
+                {
+                    if (_canvas.PositionRestorePending) ScheduleAutoPanel(cached, _sourceFingerprint, _sourceChapterId);
+                    else EnterPanelModeFromResult(cached, false);
+                }
+                else ShowPanelNotice(cached);
+                return;
+            }
+        }
+
+        CancelPanelAnalysis();
+        _panelReady = null;
+        string path = _sourcePath;
+        string fp = _sourceFingerprint;
+        long chapterId = _sourceChapterId;
+        int gen = _panelGen;
+        _panelRunning = true;
+        if (_panelAutoButton is not null) _panelAutoButton.IsEnabled = false;
+        var cts = new System.Threading.CancellationTokenSource();
+        _panelCts = cts;
+        var token = cts.Token;
+        ShowPanelProgress(0, 0);
+
+        Task.Run(() =>
+        {
+            try
+            {
+                int lastPosted = -1;
+                using var provider = PageSourceFactory.Open(path);
+                var result = PanelAnalyzer.Analyze(provider, fp, (done, total) =>
+                {
+                    if (token.IsCancellationRequested) return;
+                    if (done != total && total > 0 && done - lastPosted < Math.Max(1, total / 50)) return;
+                    lastPosted = done;
+                    int d = done, t = total;
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (gen == _panelGen && _panelRunning) ShowPanelProgress(d, t);
+                    }));
+                }, token);
+                if (token.IsCancellationRequested) return;
+                int decision = result.Summary.PanelCount > 0 && result.Summary.DetectionRate >= 0.6 ? 0 : 1;
+                try { _db!.SavePanelAnalysis(chapterId, fp, decision, result.Pages); }
+                catch (Exception ex) { Log.W($"保存分格结果失败：{ex.Message}"); }
+                Dispatcher.BeginInvoke(new Action(() => OnPanelAnalysisCompleted(gen, fp, chapterId, result, restorePanelAfterRescan)));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (gen != _panelGen) return;
+                    _panelRunning = false;
+                    _panelCts = null;
+                    if (_panelAutoButton is not null) _panelAutoButton.IsEnabled = !_canvas.IsPanelMode && !string.IsNullOrEmpty(_sourcePath);
+                    Log.W($"自动分格分析失败：{ex}");
+                    ShowPanelError($"分析失败：{ex.Message}");
+                }));
+            }
+        });
+    }
+
+    private void OnPanelAnalysisCompleted(int gen, string fp, long chapterId, PanelAnalysisResult result, bool restorePanelAfterRescan)
+    {
+        if (gen != _panelGen || fp != _sourceFingerprint || chapterId != _sourceChapterId) return;
+        _panelRunning = false;
+        _panelCts = null;
+        if (_panelAutoButton is not null) _panelAutoButton.IsEnabled = !_canvas.IsPanelMode && !string.IsNullOrEmpty(_sourcePath);
+        _panelReady = result;
+        Log.W($"自动分格分析完成：{result.Summary.PageCount} 页，{result.Summary.PanelCount} 格，" +
+              $"检出率 {result.Summary.DetectionRate:P0}，内容覆盖 {result.Summary.Coverage:P0}");
+        if (restorePanelAfterRescan && result.Panels.Count > 0)
+        {
+            // 旧缓存的决定本来就是“已启用分格”：升级检测算法后自动采用新结果，
+            // 不逼用户再点一次“启用”。旧间隙已在分析阶段抛弃，这里也不会瞬间闪回旧布局。
+            if (_canvas.PositionRestorePending)
+            {
+                SetPanelDecision(2);
+                ScheduleAutoPanel(result, fp, chapterId);
+            }
+            else EnterPanelModeFromResult(result, true);
+        }
+        else ShowPanelNotice(result);
+    }
+
+    private void ScheduleAutoPanel(PanelAnalysisResult result, string fp, long chapterId)
+    {
+        _pendingAutoPanel = result;
+        _pendingAutoFp = fp;
+        _pendingAutoChapter = chapterId;
+        _autoPanelTries = 0;
+    }
+
+    private void TryAutoEnterPanel()
+    {
+        if (_pendingAutoPanel is null) return;
+        if (_pendingAutoFp != _sourceFingerprint || _pendingAutoChapter != _sourceChapterId)
+        {
+            _pendingAutoPanel = null;
+            return;
+        }
+        if (_canvas.IsPanelMode) { _pendingAutoPanel = null; return; }
+        // 等 SetProvider 的“页+页内偏移”续读真正应用（需要一次布局）后再进分格，
+        // 这样能落在上次阅读的那一格，而不是页首。
+        if (_canvas.PositionRestorePending && _autoPanelTries++ < 50) return;
+        var result = _pendingAutoPanel;
+        _pendingAutoPanel = null;
+        EnterPanelModeFromResult(result, false);
+    }
+
+    private void EnterPanelModeFromResult(PanelAnalysisResult result, bool persistDecision)
+    {
+        if (result.Panels.Count == 0 || _canvas.IsPanelMode) return;
+        _pendingAutoPanel = null;
+        CloseZoomPopup();
+        if (_settingsOpen) ToggleSettings();
+        _panelReady = result;
+        _canvas.EnterPanelMode(result.Panels);
+        if (persistDecision) SetPanelDecision(2);
+        HidePanelCard();
+        UpdatePanelModeUi();
+        UpdateProgressUi();
+        ShowChrome();
+    }
+
+    private void RestoreFromPanelMode()
+    {
+        if (!_canvas.IsPanelMode) return;
+        _canvas.RestorePanelMode();
+        SetPanelDecision(3);
+        HidePanelCard();
+        UpdatePanelModeUi();
+        UpdateProgressUi();
+        ShowChrome();
+    }
+
+    private void UpdatePanelModeUi()
+    {
+        bool p = _canvas.IsPanelMode;
+        if (_zoomLabel is not null) _zoomLabel.Visibility = p ? Visibility.Collapsed : Visibility.Visible;
+        if (_panelAutoButton is not null)
+        {
+            _panelAutoButton.Visibility = p ? Visibility.Collapsed : Visibility.Visible;
+            _panelAutoButton.IsEnabled = !p && !_panelRunning && !string.IsNullOrEmpty(_sourcePath);
+        }
+        if (_panelRestoreButton is not null) _panelRestoreButton.Visibility = p ? Visibility.Visible : Visibility.Collapsed;
+        if (p) CloseZoomPopup();
+    }
+
+    private void SetPanelDecision(int decision)
+    {
+        var db = _db;
+        long chapterId = _sourceChapterId;
+        string fp = _sourceFingerprint;
+        if (db is null || chapterId == 0 || string.IsNullOrEmpty(fp)) return;
+        Task.Run(() =>
+        {
+            try { db.SetPanelDecision(chapterId, fp, decision); }
+            catch (Exception ex) { Log.W($"保存分格决定失败：{ex.Message}"); }
+        });
+    }
+
+    private void ClearPanelCaches()
+    {
+        // 先取消进行中的分析，否则它完成后会把刚清掉的缓存重新写回来。
+        CancelPanelAnalysis();
+        if (_canvas.IsPanelMode)
+        {
+            // 这里只退出分格界面；不写“用户忽略”决定，因为紧接着就要清空全部缓存。
+            _canvas.RestorePanelMode();
+            UpdatePanelModeUi();
+            UpdateProgressUi();
+            ShowChrome();
+        }
+        try { _db?.ClearPanelCache(); }
+        catch (Exception ex) { Log.W($"清除分格缓存失败：{ex.Message}"); }
+        _panelReady = null;
+        _pendingAutoPanel = null;
+        HidePanelCard();
+        RefreshSettingsRows();
+        Log.W("已清除自动分格缓存，下次会重新分析");
     }
 
     private void ApplyZoomInput()
@@ -496,11 +940,17 @@ public sealed class MainWindow : Window
         {
             _canvas.SetZoomAbs((float)(pct / 100.0));
             UpdateZoomUi();
+            CloseZoomPopup();
         }
         else
         {
             _zoomInput.Text = $"{_canvas.Zoom * 100:F0}";
         }
+    }
+
+    private void CloseZoomPopup()
+    {
+        if (_zoomPopup is not null) _zoomPopup.Visibility = Visibility.Collapsed;
     }
 
     private void ToggleZoomPopup()
@@ -705,7 +1155,14 @@ public sealed class MainWindow : Window
 
     private void OnWheel(object sender, MouseWheelEventArgs e)
     {
-        if (_bottomBar?.IsMouseOver == true || _zoomPopup?.IsMouseOver == true) return;   // 浮条上滚轮不翻页
+        if (_bottomBar?.IsMouseOver == true || _zoomPopup?.IsMouseOver == true || _panelCard?.IsMouseOver == true) return;   // 浮条/卡片上滚轮不翻页
+        if (_canvas.IsPanelMode)
+        {
+            _canvas.StepPanel(e.Delta > 0 ? -1 : 1);
+            UpdateProgressUi();
+            e.Handled = true;
+            return;
+        }
         if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
         {
             var pos = Physical(e.GetPosition(_host));
@@ -734,6 +1191,7 @@ public sealed class MainWindow : Window
     private void OnDragStart(object sender, MouseButtonEventArgs e)
     {
         if (e.OriginalSource is DependencyObject d && IsChrome(d)) return;   // 点在菜单/浮条上不算拖拽
+        CloseZoomPopup();   // 点阅读区空白处同样收起缩放弹层
         _dragging = true; _dragLast = e.GetPosition(this);
         CaptureMouse();
     }
@@ -742,7 +1200,7 @@ public sealed class MainWindow : Window
     {
         for (var cur = d; cur is not null; cur = VisualTreeHelper.GetParent(cur))
         {
-            if (ReferenceEquals(cur, _bottomBar) || ReferenceEquals(cur, _zoomPopup) || ReferenceEquals(cur, _menu) || ReferenceEquals(cur, _settingsPanel)) return true;
+            if (ReferenceEquals(cur, _bottomBar) || ReferenceEquals(cur, _zoomPopup) || ReferenceEquals(cur, _panelCard) || ReferenceEquals(cur, _menu) || ReferenceEquals(cur, _settingsPanel)) return true;
         }
         return false;
     }
@@ -768,13 +1226,26 @@ public sealed class MainWindow : Window
 
     private void OnKey(object sender, KeyEventArgs e)
     {
+        // 缩放输入框聚焦时，把键盘交还给输入框（否则 PreviewKeyDown 全吞，回车/退格都不灵）
+        if (_zoomInput?.IsKeyboardFocusWithin == true)
+        {
+            if (e.Key == Key.Escape) { CloseZoomPopup(); e.Handled = true; }
+            return;
+        }
         bool ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
         switch (e.Key)
         {
-            case Key.Escape: _canvas.ResetZoom(); UpdateZoomUi(); break;
+            case Key.Escape:
+                if (_zoomPopup?.Visibility == Visibility.Visible) { CloseZoomPopup(); break; }
+                if (_panelRunning) { CancelPanelAnalysis(); break; }
+                if (_panelCard?.Visibility == Visibility.Visible) { HidePanelCard(); break; }
+                if (_canvas.IsPanelMode) { RestoreFromPanelMode(); break; }
+                _canvas.ResetZoom(); UpdateZoomUi(); break;
             case Key.Space: PageOrScroll(0.92f); break;
             case Key.Up: PageOrScroll(-0.25f); break;
             case Key.Down: PageOrScroll(0.25f); break;
+            case Key.Left when _canvas.IsPanelMode: _canvas.StepPanel(-1); UpdateProgressUi(); break;
+            case Key.Right when _canvas.IsPanelMode: _canvas.StepPanel(1); UpdateProgressUi(); break;
             case Key.Left when _canvas.ReadMode != 0: _canvas.StepPage(_canvas.Rtl ? 1 : -1); UpdateProgressUi(); break;
             case Key.Right when _canvas.ReadMode != 0: _canvas.StepPage(_canvas.Rtl ? -1 : 1); UpdateProgressUi(); break;
             case Key.Home: _canvas.JumpToFraction(0); UpdateProgressUi(); break;
@@ -783,6 +1254,7 @@ public sealed class MainWindow : Window
             case Key.PageUp: PageOrScroll(-1f); break;
             case Key.O when ctrl: OpenDialog(); break;
             case Key.D when ctrl: OpenFolderDialog(); break;
+            case Key.G when ctrl: AnalyzePanels(); break;
             case Key.M when ctrl: _canvas.SetReadMode((_canvas.ReadMode + 1) % 3); SyncModeChecks(); break;
             case Key.T when ctrl: _canvas.SetReadMode(_canvas.ReadMode, !_canvas.Rtl); SyncModeChecks(); break;
             case Key.D1 when ctrl: _canvas.SetReadMode(0); SyncModeChecks(); break;
@@ -807,7 +1279,12 @@ public sealed class MainWindow : Window
     /// <summary>方向/翻页键：条漫=滚动，页漫=翻页。</summary>
     private void PageOrScroll(float screens)
     {
-        if (_canvas.ReadMode != 0)
+        if (_canvas.IsPanelMode)
+        {
+            _canvas.StepPanel(screens > 0 ? 1 : -1);
+            UpdateProgressUi();
+        }
+        else if (_canvas.ReadMode != 0)
         {
             _canvas.StepPage(screens > 0 ? 1 : -1);
             UpdateProgressUi();
@@ -839,56 +1316,112 @@ public sealed class MainWindow : Window
 
     public void OpenPath(string path)
     {
+        CancelPanelAnalysis();
+        if (_panelAutoButton is not null) _panelAutoButton.IsEnabled = false;
         try
         {
             // UI 线程零 IO：打开源/读进度/建档全在后台线程，完成后回 UI 线程装到画布
             Task.Run(() =>
             {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                var provider = PageSourceFactory.Open(path);
-                sw.Stop();
-                long openMs = sw.ElapsedMilliseconds;
-                long bookId = 0, chapterId = 0;
-                ProgressSnapshot? prog = null;
-                string? title = provider.Title;
+                IPageProvider? provider = null;
                 try
                 {
-                    if (_db is not null)
-                    {
-                        var info = new FileInfo(path);
-                        string fp = Directory.Exists(path)
-                            ? "dir"
-                            : $"{info.Length}:{info.LastWriteTimeUtc.Ticks}";
-                        (bookId, chapterId, title) = _db.EnsureBook(path, provider.Title,
-                            provider.Pages.Count, Directory.Exists(path) ? 0 : info.Length, fp);
-                        prog = _db.LoadProgress(bookId);
-                    }
-                }
-                catch (Exception ex) { Log.W($"建档/读进度失败（不影响阅读）：{ex.Message}"); }
-
-                int suggested = ModeGuesser.Guess(provider);
-
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    provider = PageSourceFactory.Open(path);
+                    sw.Stop();
+                    long openMs = sw.ElapsedMilliseconds;
+                    long bookId = 0, chapterId = 0;
+                    ProgressSnapshot? prog = null;
+                    PanelAnalysisResult? cached = null;
+                    int cacheDecision = 0;
+                    bool panelRescan = false;
+                    string? title = provider.Title;
+                    string fp = SourceFingerprint(path);
+                    bool isDir = Directory.Exists(path);
+                    long sizeBytes = isDir ? 0 : new FileInfo(path).Length;
                     try
                     {
-                        BookPrefs.SetLastOpenDir(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path)));
-                        var shown = title is { Length: > 0 } t ? t : Path.GetFileName(path);
-                        Title = $"{shown} — ToonReader";
-                        _canvas.SetProvider(provider, _db, bookId, chapterId, prog);
-                        _canvas.ApplySuggestedMode(suggested);
-                        if (_opts.Zoom > 0) { _canvas.SetZoomAbs(_opts.Zoom); Log.W($"诊断：强制缩放 {_opts.Zoom:F2}x"); }
-                        UpdateProgressUi();
-                        Log.W($"源就绪 {path} 页数={provider.Pages.Count} 打开耗时={openMs}ms" +
-                              (prog is null ? "" : $" 上次位置 页{prog.PageIndex + 1} 偏移{prog.CanvasOffsetPx:F0}px 缩放{prog.ZoomScale:F2}x"));
+                        if (_db is not null)
+                        {
+                            (bookId, chapterId, title) = _db.EnsureBook(path, provider.Title,
+                                provider.Pages.Count, sizeBytes, fp);
+                            prog = _db.LoadProgress(bookId);
+                            var cache = _db.LoadPanelCache(chapterId, fp);
+                            if (cache is not null)
+                            {
+                                cacheDecision = cache.Decision;
+                                if (cache.NeedsRescan) panelRescan = true;
+                                else if (cache.Pages.Count == provider.Pages.Count)
+                                {
+                                    var built = PanelAnalyzer.BuildResult(fp, cache.Pages);
+                                    if (built.Panels.Count > 0) cached = built;
+                                }
+                            }
+                        }
                     }
-                    catch (Exception ex) { Log.W($"装到画布失败 {path}: {ex.Message}"); }
-                }));
+                    catch (Exception ex) { Log.W($"建档/读进度/读分格缓存失败（不影响阅读）：{ex.Message}"); }
+
+                    int suggested = ModeGuesser.Guess(provider);
+                    IPageProvider opened = provider;
+                    provider = null;   // 所有权交给 UI 线程的 SetProvider
+
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        try
+                        {
+                            CancelPanelAnalysis();
+                            BookPrefs.SetLastOpenDir(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path)));
+                            var shown = title is { Length: > 0 } t ? t : Path.GetFileName(path);
+                            Title = $"{shown} — ToonReader";
+                            _sourcePath = path;
+                            _sourceFingerprint = fp;
+                            _sourceChapterId = chapterId;
+                            _panelReady = cached;
+                            _canvas.SetProvider(opened, _db, bookId, chapterId, prog);
+                            _canvas.ApplySuggestedMode(suggested);
+                            if (_opts.Zoom > 0) { _canvas.SetZoomAbs(_opts.Zoom); Log.W($"诊断：强制缩放 {_opts.Zoom:F2}x"); }
+                            UpdatePanelModeUi();
+                            UpdateProgressUi();
+                            if (cached is not null && cacheDecision == 2)
+                                ScheduleAutoPanel(cached, fp, chapterId);
+                            else if (panelRescan && cacheDecision == 2)
+                            {
+                                Log.W("分格缓存检测算法已更新，自动重新分析");
+                                AnalyzePanels(true);
+                            }
+                            Log.W($"源就绪 {path} 页数={opened.Pages.Count} 打开耗时={openMs}ms" +
+                                  (prog is null ? "" : $" 上次位置 页{prog.PageIndex + 1} 偏移{prog.CanvasOffsetPx:F0}px 缩放{prog.ZoomScale:F2}x") +
+                                  (cached is null ? (panelRescan ? $" 分格缓存为旧检测算法（决定={cacheDecision}）" : " 无分格缓存")
+                                                  : $" 分格缓存决定={cacheDecision}"));
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.W($"装到画布失败 {path}: {ex.Message}");
+                            opened.Dispose();
+                            _hud.Text = $"打开失败：{ex.Message}";
+                            _hud.Visibility = Visibility.Visible;
+                            if (_panelAutoButton is not null)
+                                _panelAutoButton.IsEnabled = !_canvas.IsPanelMode && !string.IsNullOrEmpty(_sourcePath);
+                        }
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    provider?.Dispose();
+                    Log.W($"打开失败 {path}: {ex}");
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _hud.Text = $"打开失败：{ex.Message}";
+                        _hud.Visibility = Visibility.Visible;
+                        if (_panelAutoButton is not null)
+                            _panelAutoButton.IsEnabled = !_canvas.IsPanelMode && !string.IsNullOrEmpty(_sourcePath);
+                    }));
+                }
             });
         }
         catch (Exception ex)
         {
-            Log.W($"打开失败 {path}: {ex.Message}");
+            Log.W($"打开失败 {path}: {ex}");
             _hud.Text = $"打开失败：{ex.Message}";
             _hud.Visibility = Visibility.Visible;
         }
@@ -932,6 +1465,7 @@ public sealed class MainWindow : Window
             "F1 使用说明 · F3 调试信息 · F11 全屏",
             "Ctrl+O 开文件 · Ctrl+D 开文件夹/整部漫画",
             "滚轮滚动 · Shift+滚轮精调 · Ctrl+滚轮缩放 · 空格翻屏",
+            "自动分格：Ctrl+G 分析/启用 · Esc 或“恢复原样”退出",
             "",
             $"库文件：{_db?.DbPath}",
         };
@@ -941,12 +1475,22 @@ public sealed class MainWindow : Window
     private void BuildSettingsPanel()
     {
         var stack = new StackPanel();
-        for (int i = 0; i < 12; i++)
+        for (int i = 0; i < 13; i++)
         {
             var tb = new TextBlock { FontSize = 14, Margin = new Thickness(0, 2, 0, 2), Foreground = Brushes.White };
             _settingsRows.Add(tb);
             stack.Children.Add(tb);
         }
+        _settingsClearPanelButton = new Button
+        {
+            Content = "清除自动分格缓存（下次重新分析）",
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 12, 0, 0),
+            Padding = new Thickness(10, 4, 10, 4),
+            Style = DarkButtonStyle(),
+        };
+        _settingsClearPanelButton.Click += (s, e) => ClearPanelCaches();
+        stack.Children.Add(_settingsClearPanelButton);
         _settingsPanel = new Border
         {
             Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x14, 0x16, 0x1C)),
@@ -962,8 +1506,4 @@ public sealed class MainWindow : Window
         _stage.Children.Add(_settingsPanel);
     }
 }
-
-
-
-
 

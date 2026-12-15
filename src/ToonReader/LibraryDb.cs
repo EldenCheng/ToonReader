@@ -98,6 +98,19 @@ public sealed class LibraryDb : IDisposable
         Exec(@"CREATE TABLE IF NOT EXISTS Settings(key TEXT PRIMARY KEY, value TEXT);");
         Exec(@"CREATE TABLE IF NOT EXISTS ReadHistory(
                  book_id INTEGER PRIMARY KEY, last_read_at TEXT NOT NULL);");
+        // 阶段 2：分格结果按 章+页 缓存；决策按章缓存。文件指纹变化时读取端判失效。
+        Exec(@"CREATE TABLE IF NOT EXISTS PanelCache(
+                 chapter_id INTEGER NOT NULL,
+                 page_index INTEGER NOT NULL,
+                 gaps_json TEXT NOT NULL,
+                 analyzed_at TEXT NOT NULL,
+                 decision INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(chapter_id,page_index));");
+        Exec(@"CREATE TABLE IF NOT EXISTS PanelModeDecision(
+                 chapter_id INTEGER PRIMARY KEY,
+                 decision INTEGER NOT NULL,
+                 file_fingerprint TEXT,
+                 updated_at TEXT NOT NULL);");
         _running = true;
         _lastFlushTs = Environment.TickCount64;
         _writer = new Thread(WriterLoop) { IsBackground = true, Name = "LibraryDbWriter" };
@@ -270,6 +283,159 @@ public sealed class LibraryDb : IDisposable
                 ZoomScale = (float)r.GetDouble(3),
                 Mode = r.GetInt32(4),
             };
+        }
+    }
+
+    // ---------- 自动分格缓存 ----------
+
+    /// <summary>保存一章的全部分析结果与决策（0=未分析待确认 1=不适用 2=已启用 3=用户忽略）。
+    /// 由分析后台线程调用；整批写入一个事务，避免半份缓存。</summary>
+    public void SavePanelAnalysis(long chapterId, string fingerprint, int decision, List<PanelPageGaps> pages)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            try
+            {
+                using var tx = _conn.BeginTransaction();
+                var now = DateTime.UtcNow.ToString("O");
+                using (var del = _conn.CreateCommand())
+                {
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM PanelCache WHERE chapter_id=$c;";
+                    del.Parameters.AddWithValue("$c", chapterId);
+                    del.ExecuteNonQuery();
+                }
+                foreach (var pg in pages)
+                {
+                    using var ins = _conn.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText = @"INSERT INTO PanelCache(chapter_id,page_index,gaps_json,analyzed_at,decision)
+                                        VALUES($c,$p,$j,$t,$d);";
+                    ins.Parameters.AddWithValue("$c", chapterId);
+                    ins.Parameters.AddWithValue("$p", pg.PageIndex);
+                    ins.Parameters.AddWithValue("$j", PanelAnalyzer.SerializePages(new List<PanelPageGaps> { pg }));
+                    ins.Parameters.AddWithValue("$t", now);
+                    ins.Parameters.AddWithValue("$d", decision);
+                    ins.ExecuteNonQuery();
+                }
+                using (var dec = _conn.CreateCommand())
+                {
+                    dec.Transaction = tx;
+                    dec.CommandText = @"INSERT INTO PanelModeDecision(chapter_id,decision,file_fingerprint,updated_at)
+                                        VALUES($c,$d,$f,$t)
+                                        ON CONFLICT(chapter_id) DO UPDATE SET
+                                          decision=$d, file_fingerprint=$f, updated_at=$t;";
+                    dec.Parameters.AddWithValue("$c", chapterId);
+                    dec.Parameters.AddWithValue("$d", decision);
+                    dec.Parameters.AddWithValue("$f", fingerprint);
+                    dec.Parameters.AddWithValue("$t", now);
+                    dec.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+            catch (Exception ex) { Log.W($"分格缓存写入失败：{ex.Message}"); }
+        }
+    }
+
+    /// <summary>读取一章缓存；文件指纹不符视作没有缓存（触发重分析）。
+    /// 旧检测算法生成的缓存仍返回决策和旧间隙，但 NeedsRescan=true，调用方不得再用旧间隙建格。</summary>
+    public PanelCacheRecord? LoadPanelCache(long chapterId, string fingerprint)
+    {
+        if (_conn is null) return null;
+        lock (_conn)
+        {
+            try
+            {
+                int decision = 0;
+                string? dbFp = null;
+                using (var d = _conn.CreateCommand())
+                {
+                    d.CommandText = "SELECT decision,file_fingerprint FROM PanelModeDecision WHERE chapter_id=$c;";
+                    d.Parameters.AddWithValue("$c", chapterId);
+                    using var r = d.ExecuteReader();
+                    if (r.Read())
+                    {
+                        decision = r.GetInt32(0);
+                        dbFp = r.IsDBNull(1) ? null : r.GetString(1);
+                    }
+                }
+                if (dbFp != fingerprint) return null;
+
+                var pages = new List<PanelPageGaps>();
+                using (var q = _conn.CreateCommand())
+                {
+                    q.CommandText = "SELECT gaps_json FROM PanelCache WHERE chapter_id=$c ORDER BY page_index;";
+                    q.Parameters.AddWithValue("$c", chapterId);
+                    using var r = q.ExecuteReader();
+                    while (r.Read())
+                    {
+                        var one = PanelAnalyzer.DeserializePages(r.GetString(0));
+                        if (one is not null) pages.AddRange(one);
+                    }
+                }
+                if (pages.Count == 0) return null;
+                return new PanelCacheRecord
+                {
+                    Fingerprint = dbFp,
+                    Decision = decision,
+                    NeedsRescan = !PanelAnalyzer.PagesAreCurrent(pages),
+                    Pages = pages,
+                };
+            }
+            catch (Exception ex)
+            {
+                Log.W($"分格缓存读取失败：{ex.Message}");
+                return null;
+            }
+        }
+    }
+
+    /// <summary>只更新某章的用户决策（分析结果沿用缓存）。</summary>
+    public void SetPanelDecision(long chapterId, string fingerprint, int decision)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            try
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = @"INSERT INTO PanelModeDecision(chapter_id,decision,file_fingerprint,updated_at)
+                                    VALUES($c,$d,$f,$t)
+                                    ON CONFLICT(chapter_id) DO UPDATE SET
+                                      decision=$d, file_fingerprint=$f, updated_at=$t;
+                                    UPDATE PanelCache SET decision=$d WHERE chapter_id=$c;";
+                cmd.Parameters.AddWithValue("$c", chapterId);
+                cmd.Parameters.AddWithValue("$d", decision);
+                cmd.Parameters.AddWithValue("$f", fingerprint);
+                cmd.Parameters.AddWithValue("$t", DateTime.UtcNow.ToString("O"));
+                cmd.ExecuteNonQuery();
+            }
+            catch (Exception ex) { Log.W($"分格决策写入失败：{ex.Message}"); }
+        }
+    }
+
+    /// <summary>清空分格缓存与决策；chapterId 为 null 时清全部。设置面板的“重新分析”入口。</summary>
+    public void ClearPanelCache(long? chapterId = null)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            try
+            {
+                using var cmd = _conn.CreateCommand();
+                if (chapterId is { } c)
+                {
+                    cmd.CommandText = "DELETE FROM PanelCache WHERE chapter_id=$c; DELETE FROM PanelModeDecision WHERE chapter_id=$c;";
+                    cmd.Parameters.AddWithValue("$c", c);
+                }
+                else
+                {
+                    cmd.CommandText = "DELETE FROM PanelCache; DELETE FROM PanelModeDecision;";
+                }
+                cmd.ExecuteNonQuery();
+            }
+            catch (Exception ex) { Log.W($"分格缓存清理失败：{ex.Message}"); }
         }
     }
 

@@ -63,7 +63,23 @@ public sealed class ReaderCanvas : IDisposable
     private int _settleRemaining;
     private double _settleAt = -1;
     private ID3D11Texture2D? _syncStaging;   // 1x1 staging：Map 时强制等 GPU 完成
-    private float _pagePanY;             // 页漫放大后的竖向平移
+    private bool _surfaceLocked;             // 本帧是否持有 D3DImage.Lock（渲染期间禁止合成器读共享面）
+    private bool _drawBegun;                 // 本帧是否已调用 D2D BeginDraw
+    private float _pagePanX, _pagePanY;   // 页漫放大后的横/竖向平移
+    // 阶段 2：分格模式。与 _readMode 正交：进入时快照原状态，退出精确复位。
+    private readonly List<PanelSlice> _panels = new();
+    private bool _panelMode;
+    private int _panelCursor;
+    private float _panelPanX, _panelPanY;
+    private PanelSnapshot? _panelSnapshot;
+    private int _lastDrawnPanelCursor = -1;
+    private bool _lastDrawnPanelMode;
+    private float _lastDrawnPagePanX, _lastDrawnPagePanY, _lastDrawnPanelPanX, _lastDrawnPanelPanY;
+    private int _lastGoodPanel = -1, _panelSkip;
+    public const float PanelHeightRatio = 0.85f;
+    /// <summary>分格最多放大到源像素的 1.5 倍（按物理像素算）。低分辨率条漫的小格
+    /// 若强行铺满窗口会放大三四倍，线条和文字都会糊；宁可留少量黑边也保住清晰度。</summary>
+    public const float PanelMaxUpscale = 1.5f;
     private int _skipNotReady, _settleDraws;   // 诊断计数：页未就绪跳过帧 / 翻页补画帧
     private int _lastEvictPage = -1, _gapRedecode, _emptyDraws, _lastGoodPage = -1;
 
@@ -77,6 +93,7 @@ public sealed class ReaderCanvas : IDisposable
     private double _lastProgressTs = -1;
     private int _lastProgressPage = -1;
     private float _lastProgressOffset = -1;
+    private int _lastProgressPanel = -1;
 
     // 视图状态
     private float _offset;         // 世界像素（视口顶边，实际渲染位置）
@@ -86,8 +103,20 @@ public sealed class ReaderCanvas : IDisposable
     private float _visH => _backH / _zoom;
     private float _maxOffset => Math.Max(0, _totalH - _visH);
 
+    private sealed class PanelSnapshot
+    {
+        public int ReadMode, PageCursor, CurPageIdx;
+        public float Zoom, Hx0, Offset, ScrollTarget, PagePanX, PagePanY;
+    }
+
     // 自动化与统计
     public float AutoScrollScreensPerSec { get; set; }
+    public bool IsPanelMode => _panelMode;
+    public int PanelCount => _panels.Count;
+    public int PanelCursor => _panelCursor;
+    public float PanelHeightPercent => PanelHeightRatio * 100f;
+    public int PanelPageIndex => _panelMode && _panelCursor >= 0 && _panelCursor < _panels.Count
+        ? _panels[_panelCursor].PageIndex : -1;
     public bool ZoomTest { get; set; }
     /// <summary>硬看门狗：N 秒后强制请求关窗。在渲染循环内检查（Render 优先级），
     /// 不依赖 DispatcherTimer——UI 线程被渲染占满时 Background 级定时器会饿死，永远不触发。</summary>
@@ -150,11 +179,12 @@ public sealed class ReaderCanvas : IDisposable
     /// <summary>直接设定缩放（0.2~5 倍，1.0 = 适合宽度）。</summary>
     public void SetZoomAbs(float z)
     {
+        if (_panelMode) return;   // 分格模式的倍率固定为“格高 85% 屏高”，先恢复原样再调缩放
         z = Math.Clamp(z, ZoomMin, ZoomMax);
         if (Math.Abs(z - _zoom) < 0.002f) return;
         _zoom = z;
         _hx0 = Hx0For(z);
-        _pagePanY = 0;
+        _pagePanX = 0; _pagePanY = 0;
         _offset = Math.Clamp(_offset, 0, _maxOffset);
         _scrollTarget = Math.Clamp(_scrollTarget, 0, _maxOffset);
         Wake();
@@ -167,54 +197,117 @@ public sealed class ReaderCanvas : IDisposable
         return p is { WorldH: > 1 } ? p.WorldH : _backH;
     }
 
-    /// <summary>适合宽度（=1.0 基准）。</summary>
-    public void ZoomFitWidth() => SetZoomAbs(1f);
-    /// <summary>适合高度：让当前页高度正好铺满视口。</summary>
-    public void ZoomFitHeight() => SetZoomAbs(CurrentPageWorldH() / Math.Max(1, _backH));
-    /// <summary>适合页面：整页完整可见（不超出屏幕）。</summary>
-    public void ZoomFitPage() => SetZoomAbs(Math.Min(1f, CurrentPageWorldH() / Math.Max(1, _backH)));
+    /// <summary>页漫当前窗口的"页宽/页高"之和（双页为两张；末页只有一张）。</summary>
+    private float CurrentPageAspectSum()
+    {
+        int n = _store.Count;
+        if (n <= 0) return 0.7f;
+        int cnt = _readMode == 2 ? Math.Min(2, n - Math.Clamp(_pageCursor, 0, n - 1)) : 1;
+        float sum = 0f;
+        for (int k = 0; k < cnt; k++)
+        {
+            var p = _store.Peek(_pageCursor + k);
+            float aspect = p is not null && p.Decoded && p.H > 0 ? p.W / (float)p.H : 0.7f;
+            sum += Math.Clamp(aspect, 0.2f, 4f);
+        }
+        return Math.Max(sum, 0.01f);
+    }
+
+    /// <summary>页漫在 zoom=1 时的基准高度（与 DrawPageMode 的 fitH 保持一致）。</summary>
+    private float PageFitHeight() => Math.Max(1f, Math.Min(_backH, _backW / CurrentPageAspectSum()));
+
+    /// <summary>适合宽度：条漫为 1.0 基准；页漫把当前页（双页为两张）铺满窗口宽度。</summary>
+    public void ZoomFitWidth()
+    {
+        if (_readMode == 0) { SetZoomAbs(1f); return; }
+        float fitH = PageFitHeight();
+        SetZoomAbs(_backW / (CurrentPageAspectSum() * fitH));
+    }
+
+    /// <summary>适合高度：让当前页（双页为两张）高度正好铺满窗口高度。</summary>
+    public void ZoomFitHeight()
+    {
+        if (_readMode == 0) { SetZoomAbs(_backH / Math.Max(1f, CurrentPageWorldH())); return; }
+        SetZoomAbs(_backH / PageFitHeight());
+    }
+
+    /// <summary>适合页面：整页（双页为整对）完整可见，不超出窗口。</summary>
+    public void ZoomFitPage()
+    {
+        // 条漫以"整页高度放得下"为目标，宽度本来就是适宽（不会再超出）；同一页比屏幕矮时保持适宽不放大。
+        if (_readMode == 0) { SetZoomAbs(Math.Min(1f, _backH / Math.Max(1f, CurrentPageWorldH()))); return; }
+        // 页漫以 zoom=1 为"适合页面"基准。
+        SetZoomAbs(1f);
+    }
 
     // ---------- 进度（供底部滑条） ----------
 
-    /// <summary>0~1 的进度 + 展示文本（条漫按偏移，页漫按页）。</summary>
+    /// <summary>0~1 的进度 + 展示文本。**两种模式都按页**：条漫也用当前页序号显示进度、
+    /// 拖进度条也按页跳转（与其它条漫阅读器一致）；精确到页内偏移的续读信息仍由数据库
+    /// 以"页 + 页内偏移"保存，不参与界面展示。</summary>
     public (double Fraction, string Label) Progress
     {
         get
         {
-            if (_readMode != 0)
+            if (_panelMode && _panels.Count > 0)
             {
-                int n = Math.Max(1, _store.Count);
-                double f = n <= 1 ? 0 : _pageCursor / (double)(n - 1);
-                return (Math.Clamp(f, 0, 1), $"第 {Math.Min(_pageCursor + 1, n)} / {n} 页");
+                int pn = _panels.Count;
+                double pf = pn <= 1 ? 0 : _panelCursor / (double)(pn - 1);
+                return (Math.Clamp(pf, 0, 1), PanelLabel);
             }
-            double fr = _maxOffset <= 1 ? 0 : Math.Clamp(_offset / _maxOffset, 0, 1);
-            return (fr, $"{_offset:F0} / {_totalH:F0} px");
+            int n = Math.Max(1, _store.Count);
+            int cur = Math.Clamp(_readMode != 0 ? _pageCursor : _curPageIdx, 0, n - 1);
+            double f = n <= 1 ? 0 : cur / (double)(n - 1);
+            return (Math.Clamp(f, 0, 1), $"第 {cur + 1} / {n} 页");
         }
     }
 
-    /// <summary>拖进度条跳转（条漫：按世界偏移比例；页漫：按页序号）。</summary>
+    /// <summary>拖进度条跳转。分格模式下按格定位；其余模式按页定位到页首。</summary>
     public void JumpToFraction(double f)
     {
         f = Math.Clamp(f, 0, 1);
-        if (_readMode != 0)
+        if (_panelMode && _panels.Count > 0)
         {
-            int n = Math.Max(1, _store.Count);
-            _pageCursor = Math.Clamp((int)Math.Round(f * (n - 1)), 0, n - 1);
-            _offset = _store.Peek(_pageCursor)?.WorldY ?? 0;
-            _scrollTarget = _offset;
-            ScheduleSettleRedraw();
-            ForceFullRedraw();
+            JumpToPanel((int)Math.Round(f * (_panels.Count - 1)));
             return;
         }
-        _offset = Math.Clamp((float)(f * _maxOffset), 0, _maxOffset);
-        _scrollTarget = _offset;                       // 拖拽是直接定位，不做平滑滑行
-        _curPageIdx = Locate(_offset).page;
+        int n = Math.Max(1, _store.Count);
+        JumpToPage((int)Math.Round(f * (n - 1)));
+    }
+
+    /// <summary>跳转到指定页页首。条漫按世界坐标定位到该页起点，页漫同时移动页游标。
+    /// 分格模式下跳到该页的第一格。</summary>
+    public void JumpToPage(int idx)
+    {
+        int n = _store.Count;
+        if (n <= 0) return;
+        idx = Math.Clamp(idx, 0, n - 1);
+        if (_panelMode)
+        {
+            int at = _panels.FindIndex(p => p.PageIndex >= idx);
+            if (at >= 0) JumpToPanel(at);
+            return;
+        }
+        _pendingRestorePage = -1;
+        float pageTop = _store.Peek(idx)?.WorldY ?? 0;
+        // 条漫末页可能比屏幕矮：页首坐标会超过 maxOffset，夹住后避免底部露一大块背景；
+        // 页漫的 _offset 只是逻辑游标，下一页 Frame 会按页游标重置，保持页首值即可。
+        _offset = _readMode == 0 ? Math.Clamp(pageTop, 0, _maxOffset) : pageTop;
+        _scrollTarget = _offset;
+        if (_readMode != 0)
+        {
+            _pageCursor = idx;
+            _pagePanX = 0; _pagePanY = 0;
+        }
+        else _curPageIdx = idx;
+        ScheduleSettleRedraw();
         ForceFullRedraw();
     }
 
     /// <summary>切换阅读模式（0=条漫 1=单页 2=双页）。切换时保持当前位置并把模式落盘。</summary>
     public void SetReadMode(int mode, bool? rtl = null)
     {
+        if (_panelMode) { Log.W("分格模式的阅读模式固定，先“恢复原样”再切换"); return; }
         mode = Math.Clamp(mode, 0, 2);
         if (mode == _readMode && rtl is null) return;
         if (_readMode == 0) _pageCursor = Locate(_offset).page;
@@ -223,11 +316,12 @@ public sealed class ReaderCanvas : IDisposable
         BookPrefs.SetReadMode(mode);
         BookPrefs.SetRtl(_rtl);
         if (mode == 0) { _offset = _store.Peek(_pageCursor)?.WorldY ?? _offset; _scrollTarget = _offset; }
+        _pagePanX = 0; _pagePanY = 0;
         Log.W($"阅读模式 → {ModeName} {(mode == 2 ? (_rtl ? "右开" : "左开") : "")}");
         ForceFullRedraw();
     }
 
-    public string ModeName => _readMode switch { 1 => "单页", 2 => "双页", _ => "条漫" };
+    public string ModeName => _panelMode ? "分格" : _readMode switch { 1 => "单页", 2 => "双页", _ => "条漫" };
 
     /// <summary>按抽样结果自动建议模式——只在用户从未手动选过模式时生效（设计：只建议，不打扰）。
     /// 注意：**不要**在这里用偏移反推页码 —— 此刻布局还是估算态，会把刚恢复的阅读位置覆盖掉
@@ -244,15 +338,145 @@ public sealed class ReaderCanvas : IDisposable
     /// <summary>页漫翻页（step 由模式决定：双页跳 2 页）。</summary>
     public void StepPage(int dir)
     {
+        if (_panelMode) { StepPanel(dir); return; }
         if (_readMode == 0) return;   // 条漫模式不翻页（连续滚动）
         int step = (_readMode == 2 ? 2 : 1) * Math.Sign(dir);
         int max = Math.Max(0, _store.Count - 1);
         _pageCursor = Math.Clamp(_pageCursor + step, 0, max);
-        _pagePanY = 0;
+        _pagePanX = 0; _pagePanY = 0;
         _offset = _store.Peek(_pageCursor)?.WorldY ?? 0;
         _scrollTarget = _offset;
         ScheduleSettleRedraw();
         ForceFullRedraw();
+    }
+
+    // ---------- 阶段 2：分格模式 ----------
+
+    /// <summary>进入分格模式。首次进入先快照当前缩放/模式/位置，退出时原样复位。
+    /// 当前页定位到该页的第一格（含当前阅读页）。</summary>
+    public void EnterPanelMode(IReadOnlyList<PanelSlice> panels)
+    {
+        if (panels.Count == 0 || _store.Count == 0) return;
+        // 日志里的“原状态”必须取进入前的快照；_panelMode 一置位，ModeName 就变了。
+        int prevModeCode = _panelMode ? (_panelSnapshot?.ReadMode ?? _readMode) : _readMode;
+        string prevModeName = prevModeCode switch { 1 => "单页", 2 => "双页", _ => "条漫" };
+        float prevZoom = _panelMode ? (_panelSnapshot?.Zoom ?? _zoom) : _zoom;
+        float prevOffset = _panelMode ? (_panelSnapshot?.Offset ?? _offset) : _offset;
+        int currentPage;
+        float localFrac = -1f;
+        if (_readMode != 0) currentPage = _pageCursor;
+        else
+        {
+            var (lp, ll) = Locate(_offset);
+            currentPage = lp;
+            float wh = _store.Peek(lp)?.WorldH ?? 0f;
+            if (wh > 0f) localFrac = Math.Clamp(ll / wh, 0f, 1f);
+        }
+        if (!_panelMode)
+        {
+            _panelSnapshot = new PanelSnapshot
+            {
+                ReadMode = _readMode,
+                PageCursor = _pageCursor,
+                CurPageIdx = _curPageIdx,
+                Zoom = _zoom,
+                Hx0 = _hx0,
+                Offset = _offset,
+                ScrollTarget = _scrollTarget,
+                PagePanX = _pagePanX,
+                PagePanY = _pagePanY,
+            };
+        }
+        _panelMode = true;
+        _panels.Clear();
+        _panels.AddRange(panels);
+        int at = localFrac >= 0f
+            ? _panels.FindIndex(p => p.Contains(currentPage, localFrac))
+            : -1;
+        if (at < 0) at = _panels.FindIndex(p => p.LastPageIndex >= currentPage);
+        if (at < 0) at = _panels.Count - 1;
+        _panelCursor = at;
+        _panelPanX = 0; _panelPanY = 0;
+        _lastGoodPanel = -1;
+        _panelSkip = 0;
+        SyncPanelPage();
+        Log.W($"进入分格模式：{_panels.Count} 格 / {_store.Count} 页，当前第 {_panelCursor + 1} 格（页 {_panels[_panelCursor].PageIndex + 1}），" +
+              $"原状态 {prevModeName} {prevZoom:F2}x 偏移{prevOffset:F0}");
+        ScheduleSettleRedraw();
+        ForceFullRedraw();
+    }
+
+    /// <summary>退出分格模式并精确恢复进入前的缩放、模式、位置、双轴平移。</summary>
+    public void RestorePanelMode()
+    {
+        if (!_panelMode) return;
+        var s = _panelSnapshot;
+        _panelMode = false;
+        _panels.Clear();
+        _panelCursor = 0;
+        _panelPanX = 0; _panelPanY = 0;
+        _panelSnapshot = null;
+        _lastGoodPanel = -1;
+        if (s is not null)
+        {
+            _readMode = s.ReadMode;
+            _zoom = s.Zoom;
+            _hx0 = s.Hx0;
+            _offset = s.Offset;
+            _scrollTarget = s.ScrollTarget;
+            _pageCursor = s.PageCursor;
+            _curPageIdx = s.CurPageIdx;
+            _pagePanX = s.PagePanX;
+            _pagePanY = s.PagePanY;
+        }
+        Log.W("退出分格模式：已恢复进入前的缩放/模式/位置");
+        ScheduleSettleRedraw();
+        ForceFullRedraw();
+    }
+
+    public void StepPanel(int dir)
+    {
+        if (!_panelMode || _panels.Count == 0) return;
+        JumpToPanel(_panelCursor + Math.Sign(dir));
+    }
+
+    public void JumpToPanel(int index)
+    {
+        if (!_panelMode || _panels.Count == 0) return;
+        int at = Math.Clamp(index, 0, _panels.Count - 1);
+        if (at == _panelCursor) return;
+        _panelCursor = at;
+        _panelPanX = 0; _panelPanY = 0;
+        _panelSkip = 0;
+        SyncPanelPage();
+        ScheduleSettleRedraw();
+        ForceFullRedraw();
+    }
+
+    private void SyncPanelPage()
+    {
+        if (_panels.Count == 0) return;
+        int page = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)].PageIndex;
+        _curPageIdx = page;
+        if (_readMode != 0) _pageCursor = page;
+    }
+
+    public bool PositionRestorePending => _pendingRestorePage >= 0;
+    public bool HasLayout => _backW > 0 && _backH > 0;
+    public long BookId => _bookId;
+    public long ChapterId => _chapterId;
+
+    public string PanelLabel
+    {
+        get
+        {
+            if (!_panelMode || _panels.Count == 0) return "";
+            var slice = _panels[_panelCursor];
+            string pageText = slice.SpansPages
+                ? $"第 {slice.PageIndex + 1}–{slice.LastPageIndex + 1} / {_store.Count} 页"
+                : $"第 {slice.PageIndex + 1} / {_store.Count} 页";
+            return $"第 {_panelCursor + 1} / {_panels.Count} 格（{pageText}）";
+        }
     }
 
     /// <summary>翻页/跳转后补画两帧：GPU 写入共享面与 DWM 读取之间存在时序窗口，
@@ -438,6 +662,9 @@ public sealed class ReaderCanvas : IDisposable
     public void SetProvider(IPageProvider provider, LibraryDb? db = null, long bookId = 0, long chapterId = 0, ProgressSnapshot? progress = null)
     {
         SaveProgressNow();   // 换书前把上一本的进度落盘
+        _panelMode = false; _panels.Clear(); _panelCursor = 0; _panelSnapshot = null;
+        _panelPanX = _panelPanY = 0; _pagePanX = _pagePanY = 0;
+        _lastDrawnPanelMode = false; _lastDrawnPanelCursor = -1; _lastGoodPanel = -1;
         _pipeline?.Dispose();
         _pipeline = null;
         lock (_store.Gate)
@@ -457,6 +684,7 @@ public sealed class ReaderCanvas : IDisposable
         _lastGoodPage = -1;
         _lastEvictPage = -1;
         _restoreWarned = false;
+        _lastProgressPage = -1; _lastProgressPanel = -1;
 
         // 缩放记忆按"整本书"（同一部漫画的各话共享）+ 迁移旧版按章节存的记录
         _bookKey = BookPrefs.ZoomKeyFor(provider.SourcePath);
@@ -522,6 +750,22 @@ public sealed class ReaderCanvas : IDisposable
     private void PostProgress()
     {
         if (_db is null || _bookId == 0) return;
+        if (_panelMode && _panels.Count > 0)
+        {
+            var slice = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)];
+            float worldH = _store.Peek(slice.PageIndex)?.WorldH ?? 0f;
+            _db.PostProgress(new ProgressSnapshot
+            {
+                BookId = _bookId,
+                ChapterId = _chapterId,
+                PageIndex = slice.PageIndex,
+                // 存格首在该页世界坐标中的位置：重开时据此落回同一格
+                CanvasOffsetPx = Math.Max(0f, slice.Y0 * worldH),
+                ZoomScale = _panelSnapshot?.Zoom ?? _zoom,
+                Mode = _panelSnapshot?.ReadMode ?? _readMode,
+            });
+            return;
+        }
         var (page, local) = Locate(_offset);
         _db.PostProgress(new ProgressSnapshot
         {
@@ -537,13 +781,24 @@ public sealed class ReaderCanvas : IDisposable
     /// <summary>切书/退出时：缩放写 settings.json（人可读备份）+ 进度立即落盘。</summary>
     public void SaveProgressNow()
     {
-        SaveZoomPref();
+        if (!_panelMode) SaveZoomPref();
         PostProgress();
         _db?.Flush();
     }
 
     private DecodePipeline.ViewInfo GetViewInfo()
     {
+        // 分格模式：按当前格的页号预取 ±2 页（同一页可能有多个格，切格不换页也不掉图）
+        if (_panelMode && _panels.Count > 0)
+        {
+            int n = _store.Count;
+            int pi = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)].PageIndex;
+            int a = Math.Clamp(pi - 2, 0, n - 1), b = Math.Clamp(pi + 2, 0, n - 1);
+            float top = _store.Peek(a)?.WorldY ?? 0;
+            var pb = _store.Peek(b);
+            float bottom = (pb?.WorldY ?? 0) + (pb?.WorldH ?? _backH);
+            return new DecodePipeline.ViewInfo(pi, top, bottom);
+        }
         // 页漫模式：预取窗口按**页**算（±2 页）。若按"±2 屏"算，条漫的单页往往有 3~6 屏高，
         // 窗口根本覆盖不到下一页 → 双页模式的第二页永远不解码（实测踩中）。
         if (_readMode != 0 && _store.Count > 0)
@@ -658,7 +913,18 @@ public sealed class ReaderCanvas : IDisposable
         _lastFrameTs = now;
 
         try { Frame(dt); }
-        catch (Exception ex) { Log.W($"渲染异常 {ex.Message}"); }
+        catch (Exception ex)
+        {
+            Log.W($"渲染异常 {ex.Message}");
+            // 异常可能停在 Lock 与 FinishFrame 之间：先把 D2D 收尾、释放合成锁，
+            // 否则下一帧 Lock 永远等不到，整个画面冻结。
+            try
+            {
+                if (_drawBegun) { _ctx?.EndDraw(); _drawBegun = false; }
+            }
+            catch { /* 已经坏掉的 EndDraw 不再掩盖原始异常 */ }
+            ReleaseSurfaceLock();
+        }
 
         // 诊断导出（在渲染回调里，不受空闲跳绘影响——纹理里存着最后一次绘制结果）
         if (!_dumped && DumpPath is not null && DumpAtSec >= 0 && _clock.Elapsed.TotalSeconds >= DumpAtSec)
@@ -684,7 +950,33 @@ public sealed class ReaderCanvas : IDisposable
         }
 
         EnsureLayout();
-        if (_readMode != 0)
+        if (_panelMode && _panels.Count > 0)
+        {
+            _panelCursor = Math.Clamp(_panelCursor, 0, _panels.Count - 1);
+            SyncPanelPage();
+            if (AutoScrollScreensPerSec > 0)
+            {
+                _autoPageAcc += dt * AutoScrollScreensPerSec;
+                if (_autoPageAcc >= 1.0)
+                {
+                    _autoPageAcc = 0;
+                    StepPanel(1);
+                }
+            }
+            int pi = _panels[_panelCursor].PageIndex;
+            if (pi != _lastEvictPage)
+            {
+                _lastEvictPage = pi;
+                int lo = pi - 2, hi = pi + 2;
+                if (_lastGoodPanel >= 0 && _lastGoodPanel < _panels.Count)
+                {
+                    int gp = _panels[_lastGoodPanel].PageIndex;
+                    lo = Math.Min(lo, gp - 1); hi = Math.Max(hi, gp + 1);
+                }
+                EvictOutsidePages(lo, hi);
+            }
+        }
+        else if (_readMode != 0)
         {
             // 页漫模式：世界坐标吸附到当前页起点——解码预取窗口沿用同一条管线，零改动
             _pageCursor = Math.Clamp(_pageCursor, 0, Math.Max(0, _store.Count - 1));
@@ -758,6 +1050,10 @@ public sealed class ReaderCanvas : IDisposable
             || _gpuUploads != _lastDrawnUploads
             || _pageCursor != _lastDrawnCursor
             || _readMode != _lastDrawnMode
+            || _panelMode != _lastDrawnPanelMode
+            || _panelCursor != _lastDrawnPanelCursor
+            || _pagePanX != _lastDrawnPagePanX || _pagePanY != _lastDrawnPagePanY
+            || _panelPanX != _lastDrawnPanelPanX || _panelPanY != _lastDrawnPanelPanY
             || _store.GpuDispose.Count > 0
             || ProbeMagenta;   // 诊断模式每帧都画（观察合成是否随绘制恢复）
         // 翻页后的"补画"：到点强制重绘一次，覆盖可能被抓到的半张帧
@@ -776,29 +1072,22 @@ public sealed class ReaderCanvas : IDisposable
 
         _lastDrawnCursor = _pageCursor; _lastDrawnMode = _readMode;
 
+        if (_panelMode) { DrawPanelMode(verNow, dt); return; }
         if (_readMode != 0)
         {
             DrawPageMode(verNow, dt);
             return;
         }
 
-        _ctx!.Target = _target;
-        _ctx.BeginDraw();
+        BeginSurfaceDraw();
         if (ProbeMagenta)
         {
             // 诊断 A/B：纯色填充，完全不碰 DrawBitmap
-            _ctx.Clear(new Color4(1f, 0f, 1f, 1f));
-            _ctx.EndDraw();
-            _device11?.ImmediateContext?.Flush();
-            _d3dImage.Lock();
-            _d3dImage.AddDirtyRect(new Int32Rect(0, 0, _backW, _backH));
-            _d3dImage.Unlock();
-            _lastDrawnOffset = _offset; _lastDrawnZoom = _zoom; _lastDrawnHx0 = _hx0;
-            _lastDrawnBackW = _backW; _lastDrawnVer = verNow; _lastDrawnUploads = _gpuUploads;
-            _frames++;
+            _ctx!.Clear(new Color4(1f, 0f, 1f, 1f));
+            FinishFrame(verNow, true, dt, zoomSwitched);
             return;
         }
-        _ctx.Clear(new Color4(0.05f, 0.05f, 0.07f, 1f));
+        _ctx!.Clear(new Color4(0.05f, 0.05f, 0.07f, 1f));
         _ctx.Transform = System.Numerics.Matrix3x2.Identity;   // 全部按屏幕像素直接绘制
 
         // 水平屏幕范围（整数像素，含缩放/居中平移）
@@ -958,6 +1247,14 @@ public sealed class ReaderCanvas : IDisposable
         return true;
     }
 
+    /// <summary>跨页格要所有来源页都可画，才能整格拼出来。</summary>
+    private bool PanelDrawable(PanelSlice slice)
+    {
+        foreach (var seg in slice.Segments)
+            if (!PageDrawable(seg.PageIndex)) return false;
+        return true;
+    }
+
     /// <summary>页"已解码"但条带既没 GPU 也没内存原图 = 数据被逐出过 → 需要重解。</summary>
     private bool PageHasGap(PageModel p)
     {
@@ -968,6 +1265,114 @@ public sealed class ReaderCanvas : IDisposable
                 if (s.Gpu is null && s.Raw is null) return true;
         }
         return false;
+    }
+
+    /// <summary>分格渲染：只画当前格，源图按纵向裁剪区间取子矩形；跨页格把各段按顺序拼接。
+    /// 整格缩放到窗口内（高不超过 85% 屏高、宽不超过屏宽），且最多放大到源像素的
+    /// <see cref="PanelMaxUpscale"/> 倍，避免小格强行铺满后发虚。
+    /// 未就绪时沿用最近的可画格，实在没有就保留上一帧，绝不清成黑屏。</summary>
+    private void DrawPanelMode(int verNow, double dt)
+    {
+        int nPanels = _panels.Count;
+        if (nPanels == 0) return;
+        _panelCursor = Math.Clamp(_panelCursor, 0, nPanels - 1);
+        var target = _panels[_panelCursor];
+        foreach (var seg in target.Segments)
+        {
+            var targetPg = _store.Peek(seg.PageIndex);
+            if (targetPg is not null && PageHasGap(targetPg))
+            {
+                lock (_store.Gate) { targetPg.Decoded = false; _store.Version++; }
+                _gapRedecode++;
+                Log.W($"分格缺口：页{seg.PageIndex + 1} 需要重解");
+            }
+        }
+
+        int drawCursor = _panelCursor;
+        bool placeholder = false;
+        if (!PanelDrawable(target))
+        {
+            int near = -1;
+            for (int d = 1; d <= 4 && near < 0; d++)
+            {
+                int a = _panelCursor - d, b = _panelCursor + d;
+                if (a >= 0 && PanelDrawable(_panels[a])) near = a;
+                else if (b < nPanels && PanelDrawable(_panels[b])) near = b;
+            }
+            if (near < 0 && _lastGoodPanel >= 0 && _lastGoodPanel < nPanels
+                && PanelDrawable(_panels[_lastGoodPanel])) near = _lastGoodPanel;
+            if (near < 0) { _panelSkip++; return; }
+            drawCursor = near;
+            placeholder = true;
+        }
+
+        var slice = _panels[drawCursor];
+
+        // 先量出整格的原始尺寸：宽取各段最大宽度，高为各段裁剪高度之和。
+        float totalH = 0f, maxW = 0f;
+        foreach (var seg in slice.Segments)
+        {
+            var pg = _store.Peek(seg.PageIndex);
+            if (pg is null || !pg.Decoded || pg.H <= 0) return;
+            totalH += Math.Max(1f, (Math.Clamp(seg.Y1, 0f, 1f) - Math.Clamp(seg.Y0, 0f, 1f)) * pg.H);
+            if (pg.W > maxW) maxW = pg.W;
+        }
+        if (totalH <= 0f || maxW <= 0f) return;
+
+        float scale = Math.Min(_backW / maxW, _backH * PanelHeightRatio / totalH);
+        scale = Math.Min(scale, PanelMaxUpscale);
+        if (scale <= 0f || float.IsNaN(scale)) return;
+        float dw = maxW * scale, dh = totalH * scale;
+        float cx = (_backW - dw) / 2f, cy = (_backH - dh) / 2f;
+
+        BeginSurfaceDraw();
+        _ctx!.Clear(new Color4(0.05f, 0.05f, 0.07f, 1f));
+        _ctx.Transform = System.Numerics.Matrix3x2.Identity;
+
+        bool anyDrawn = false;
+        int stripCount = 0, missingStrips = 0;
+        float destY = cy;
+        foreach (var seg in slice.Segments)
+        {
+            var p = _store.Peek(seg.PageIndex);
+            if (p is null || !p.Decoded || p.H <= 0) continue;
+            float cropY0 = Math.Clamp(seg.Y0, 0f, 1f) * p.H;
+            float cropY1 = Math.Clamp(seg.Y1, 0f, 1f) * p.H;
+            float segH = Math.Max(1f, cropY1 - cropY0);
+            float segW = p.W * scale;
+            float x0 = cx + (maxW - p.W) * scale / 2f;
+            List<StripModel> strips;
+            lock (_store.Gate) strips = p.Strips;
+            stripCount += strips.Count;
+            foreach (var s in strips)
+            {
+                float sy0 = s.Y0, sy1 = s.Y0 + s.H;
+                float iy0 = Math.Max(sy0, cropY0), iy1 = Math.Min(sy1, cropY1);
+                if (iy1 <= iy0) continue;
+                lock (_store.Gate)
+                {
+                    if (s.Gpu is null && s.Raw is not null) { s.Gpu = UploadStrip(s); if (s.Gpu is not null) { s.Raw = null; _gpuUploads++; } }
+                }
+                if (s.Gpu is null) { missingStrips++; continue; }
+                var dest = new Vortice.RawRectF(x0, destY + (iy0 - cropY0) * scale,
+                                                x0 + segW, destY + (iy1 - cropY0) * scale);
+                var src = new Vortice.RawRectF(0, iy0 - sy0, s.W, iy1 - sy0);
+                _ctx.DrawBitmap(s.Gpu, dest, 1f, BitmapInterpolationMode.Linear, src);
+                anyDrawn = true;
+                _frameDrawCalls++;
+            }
+            destY += segH * scale;
+        }
+        if (!placeholder && anyDrawn) _lastGoodPanel = drawCursor;
+        FinishFrame(verNow, anyDrawn, dt);
+        if (!anyDrawn)
+        {
+            _emptyDraws++;
+            if (_emptyDraws <= 5 || _emptyDraws % 50 == 0)
+                Log.W($"[分格空帧#{_emptyDraws}] 格{drawCursor + 1}/{nPanels} " +
+                      $"页{slice.PageIndex + 1}~{slice.LastPageIndex + 1} " +
+                      $"页高合计={totalH:F0} 源宽={maxW:F0} 源高裁剪={totalH:F0} 条带={stripCount} 无数据条={missingStrips}");
+        }
     }
 
     private void DrawPageMode(int verNow, double dt)
@@ -1014,9 +1419,8 @@ public sealed class ReaderCanvas : IDisposable
             placeholder = true;
         }
 
-        _ctx!.Target = _target;
-        _ctx.BeginDraw();
-        _ctx.Clear(new Color4(0.05f, 0.05f, 0.07f, 1f));
+        BeginSurfaceDraw();
+        _ctx!.Clear(new Color4(0.05f, 0.05f, 0.07f, 1f));
         _ctx.Transform = System.Numerics.Matrix3x2.Identity;
 
         int n = _store.Count;
@@ -1037,10 +1441,13 @@ public sealed class ReaderCanvas : IDisposable
         float sumA = slots.Sum(s => s.Aspect);
         float fitH = Math.Min(_backH, _backW / Math.Max(sumA, 0.01f));   // 铺满窗口的基准高度
         float H = fitH * _zoom;                                          // 用户缩放（页漫也吃缩放）
-        float cx = (_backW - sumA * H) / 2f;
-        // 竖向：能整页放下就居中；放不下则按用户平移量移动（拖拽可看上下）
-        float maxPan = Math.Max(0f, (H - _backH) / 2f);
-        _pagePanY = Math.Clamp(_pagePanY, -maxPan, maxPan);
+        float totalW = sumA * H;
+        // 横向/竖向：能整页放下就居中；放不下则按用户平移量移动（拖拽可看上下左右）
+        float maxPanX = Math.Max(0f, (totalW - _backW) / 2f);
+        float maxPanY = Math.Max(0f, (H - _backH) / 2f);
+        _pagePanX = Math.Clamp(_pagePanX, -maxPanX, maxPanX);
+        _pagePanY = Math.Clamp(_pagePanY, -maxPanY, maxPanY);
+        float cx = (_backW - totalW) / 2f + _pagePanX;
         float cy = (_backH - H) / 2f + _pagePanY;
         bool anyDrawn = false;
 
@@ -1112,12 +1519,15 @@ public sealed class ReaderCanvas : IDisposable
         }
 
         // 进度快照：只在位置真的变了才推（节流落盘由 LibraryDb 的后台线程负责）
-        if (_bookId != 0 && (_curPageIdx != _lastProgressPage || Math.Abs(_offset - _lastProgressOffset) > 8f)
+        int panelSnap = _panelMode ? _panelCursor : -1;
+        if (_bookId != 0 && (_curPageIdx != _lastProgressPage || Math.Abs(_offset - _lastProgressOffset) > 8f
+                || panelSnap != _lastProgressPanel)
             && nowMs - _lastProgressTs > 1500)
         {
             _lastProgressTs = nowMs;
             _lastProgressPage = _curPageIdx;
             _lastProgressOffset = _offset;
+            _lastProgressPanel = panelSnap;
             PostProgress();
         }
     }
@@ -1139,7 +1549,8 @@ public sealed class ReaderCanvas : IDisposable
     }
 
     /// <summary>强制等 GPU 把命令真正执行完（Map 一张 1x1 staging 会同步等待）。
-    /// 用于页漫：D3D11 写共享面与 DWM 读共享面之间没有隐式同步，不等待会读到半张。</summary>
+    /// 条漫与页漫都需要：D3D11 写共享面与 WPF/DWM 读共享面之间没有隐式同步，
+    /// 不等待会读到正在写的半张帧。</summary>
     private void WaitForGpu()
     {
         try
@@ -1166,19 +1577,49 @@ public sealed class ReaderCanvas : IDisposable
         catch { /* 同步失败不影响正确性，退化为只 Flush */ }
     }
 
-    /// <summary>结束一帧：EndDraw → Flush → 标脏 → 帧统计。两条渲染路径（连续 / 页漫）共用。</summary>
+    /// <summary>开始向共享面绘制：先锁住 D3DImage，再清屏/画图。
+    /// 只在 FinishFrame 里 AddDirtyRect + Unlock；渲染期间 WPF 合成器不能读同一张共享面。
+    /// 这是 D3DImage 的标准用法，也是"读到半张帧/背景露出"的根治点。</summary>
+    private void BeginSurfaceDraw()
+    {
+        _ctx!.Target = _target;
+        _d3dImage.Lock();
+        _surfaceLocked = true;
+        _ctx.BeginDraw();
+        _drawBegun = true;
+    }
+
+    private void ReleaseSurfaceLock()
+    {
+        if (!_surfaceLocked) return;
+        _surfaceLocked = false;
+        try { _d3dImage.Unlock(); }
+        catch (Exception ex) { Log.W($"释放合成锁失败：{ex.Message}"); }
+    }
+
+    /// <summary>结束一帧：EndDraw → 等 GPU 写完 → 标脏 → 解锁 → 帧统计。两条渲染路径
+    /// （连续 / 页漫）共用。**整段绘制都在锁内**，合成器不会在 Clear 与 DrawBitmap 之间采样。</summary>
     private void FinishFrame(int verNow, bool anyDrawn, double dt = 0, bool zoomSwitched = false)
     {
-        _ctx!.EndDraw();
-        // 提交 D3D11 命令到 GPU，防止 WPF 拷贝后缓冲时读到半成品帧（跨设备共享面的时序）
-        if (_readMode != 0) WaitForGpu();   // 页漫：等 GPU 真正写完再让合成器读（防半张帧）
-        else _device11?.ImmediateContext?.Flush();
-        _d3dImage.Lock();
-        _d3dImage.AddDirtyRect(new Int32Rect(0, 0, _backW, _backH));
-        _d3dImage.Unlock();
+        try
+        {
+            if (_drawBegun) { _ctx!.EndDraw(); _drawBegun = false; }
+            // 等 GPU 真正写完再解锁：跨设备共享面没有隐式同步，只 Flush 会让合成器
+            // 读到还没执行完的帧（条漫滚动/页漫翻页时闪一下背景或半张图）。
+            WaitForGpu();
+            _d3dImage.AddDirtyRect(new Int32Rect(0, 0, _backW, _backH));
+        }
+        finally
+        {
+            _drawBegun = false;
+            ReleaseSurfaceLock();
+        }
         _lastDrawnOffset = _offset; _lastDrawnZoom = _zoom; _lastDrawnHx0 = _hx0;
         _lastDrawnBackW = _backW; _lastDrawnVer = verNow; _lastDrawnUploads = _gpuUploads;
         _lastDrawnCursor = _pageCursor; _lastDrawnMode = _readMode;
+        _lastDrawnPanelMode = _panelMode; _lastDrawnPanelCursor = _panelCursor;
+        _lastDrawnPagePanX = _pagePanX; _lastDrawnPagePanY = _pagePanY;
+        _lastDrawnPanelPanX = _panelPanX; _lastDrawnPanelPanY = _panelPanY;
         _frames++;
 
         double frameMs = dt * 1000;
@@ -1473,6 +1914,7 @@ public sealed class ReaderCanvas : IDisposable
     /// <summary>滚轮/键盘滚动：只更新目标偏移，帧循环里平滑逼近（自动跑测模式仍直设）。</summary>
     public void ScrollScreens(float screens)
     {
+        if (_panelMode) return;
         if (AutoScrollScreensPerSec > 0) { Offset = _offset + screens * _visH; return; }
         _scrollTarget = Math.Clamp(_scrollTarget + screens * _visH, 0, _maxOffset);
         Wake();
@@ -1482,6 +1924,7 @@ public sealed class ReaderCanvas : IDisposable
     /// Chrome/Firefox 每格 ≈120px + ~100ms 平滑动画；连发滚轮自然累积。</summary>
     public void ScrollPx(float screenPx)
     {
+        if (_panelMode) return;
         if (AutoScrollScreensPerSec > 0) { Offset = _offset + screenPx / _zoom; return; }
         _scrollTarget = Math.Clamp(_scrollTarget + screenPx / _zoom, 0, _maxOffset);
         Wake();
@@ -1489,7 +1932,8 @@ public sealed class ReaderCanvas : IDisposable
 
     public void ZoomAt(float screenPx, float screenPy, float factor)
     {
-        if (_readMode != 0) { SetZoomAbs(_zoom * factor); _pagePanY = 0; return; }
+        if (_panelMode) return;
+        if (_readMode != 0) { SetZoomAbs(_zoom * factor); _pagePanX = 0; _pagePanY = 0; return; }
         float oldZ = _zoom;
         float z = Math.Clamp(oldZ * factor, ZoomMin, ZoomMax);   // 与数值输入/预设一致：5%~500%
         if (z == oldZ) return;
@@ -1506,9 +1950,11 @@ public sealed class ReaderCanvas : IDisposable
 
     public void PanPhysical(float dxPx, float dyPx)
     {
+        if (_panelMode) return;   // 分格按整格居中显示，不需要拖拽
         if (_readMode != 0)
         {
-            // 页漫：只做竖向平移（放大后看上下），水平方向仍居中
+            // 页漫：放大后内容超出窗口时可上下左右拖动（缩放后的包围盒由绘制帧夹取）
+            _pagePanX += dxPx;
             _pagePanY += dyPx;
             Wake();
             return;
@@ -1519,7 +1965,11 @@ public sealed class ReaderCanvas : IDisposable
         Wake();
     }
 
-    public void ResetZoom() { SetZoomAbs(1f); _hx0 = 0f; _pagePanY = 0; Wake(); }
+    public void ResetZoom()
+    {
+        if (_panelMode) return;
+        SetZoomAbs(1f); _hx0 = 0f; _pagePanX = 0; _pagePanY = 0; Wake();
+    }
 
     public void JumpPage(int idx)
     {
@@ -1528,7 +1978,11 @@ public sealed class ReaderCanvas : IDisposable
         Wake();
     }
 
-    public void JumpEnd() { _scrollTarget = _maxOffset; Wake(); }
+    public void JumpEnd()
+    {
+        if (_panelMode) { JumpToPanel(_panels.Count - 1); return; }
+        _scrollTarget = _maxOffset; Wake();
+    }
 
     // ---------- 统计 ----------
 

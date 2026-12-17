@@ -76,12 +76,30 @@ public sealed class ReaderCanvas : IDisposable
     private bool _lastDrawnPanelMode;
     private float _lastDrawnPagePanX, _lastDrawnPagePanY, _lastDrawnPanelPanX, _lastDrawnPanelPanY;
     private int _lastGoodPanel = -1, _panelSkip;
-    public const float PanelHeightRatio = 0.85f;
+    // 阶段 4：超长格阅读。只对当前满足 LongPanelLayout 的格启用；滚动量用视口物理像素，
+    // 普通格的 _longPanelActive 恒为 false，所有绘制与输入仍走原来的分支。
+    private bool _longPanelActive;
+    private int _longPanelCursor = -1;
+    private float _longPanelScroll;
+    private float _longPanelMaxScroll;
+    private float _longPanelContentHeight;
+    private float _longPanelScale;
+    private float _longPanelViewHeight;
+    // 切格/重排/结果原位更新后，若目标格尚未解码出尺寸，先把“进入位置”挂起，
+    // 等 RefreshLongPanelState 能算出真实滚动范围时再消费，避免落到错误的 0。
+    private int _longPanelPendingCursor = -1;
+    private bool _longPanelPendingBottom;
+    private int _longPanelPendingPage = -1;
+    private float _longPanelPendingFraction;
+    private bool _lastDrawnLongPanel;
+    private float _lastDrawnLongScroll = float.MinValue;
+    private float _lastDrawnLongMax = float.MinValue;
+    public const float PanelHeightRatio = LongPanelLayout.NormalHeightRatio;
     /// <summary>分格最多放大到源像素的 1.5 倍（按物理像素算）。低分辨率条漫的小格
     /// 若强行铺满窗口会放大三四倍，线条和文字都会糊；宁可留少量黑边也保住清晰度。</summary>
-    public const float PanelMaxUpscale = 1.5f;
+    public const float PanelMaxUpscale = LongPanelLayout.MaxUpscale;
     private int _skipNotReady, _settleDraws;   // 诊断计数：页未就绪跳过帧 / 翻页补画帧
-    private int _lastEvictPage = -1, _gapRedecode, _emptyDraws, _lastGoodPage = -1;
+    private int _lastEvictPage = -1, _lastEvictPanelLast = -1, _gapRedecode, _emptyDraws, _lastGoodPage = -1;
 
     // 进度持久化（DB 读写全在后台线程，画布只推快照）
     private LibraryDb? _db;
@@ -95,6 +113,7 @@ public sealed class ReaderCanvas : IDisposable
     private int _lastProgressPage = -1;
     private float _lastProgressOffset = -1;
     private int _lastProgressPanel = -1;
+    private float _lastProgressLongScroll = -1;
 
     // 视图状态
     private float _offset;         // 世界像素（视口顶边，实际渲染位置）
@@ -118,6 +137,16 @@ public sealed class ReaderCanvas : IDisposable
     public float PanelHeightPercent => PanelHeightRatio * 100f;
     public int PanelPageIndex => _panelMode && _panelCursor >= 0 && _panelCursor < _panels.Count
         ? _panels[_panelCursor].PageIndex : -1;
+    public bool IsLongPanel => _longPanelActive;
+    public float LongPanelScroll => _longPanelScroll;
+    public float LongPanelMaxScroll => _longPanelMaxScroll;
+    public float LongPanelScale => _longPanelScale;
+    public float LongPanelContentHeight => _longPanelContentHeight;
+    public int LongPanelPercent => _longPanelActive && _longPanelMaxScroll > 0.5f
+        ? (int)MathF.Round(100f * _longPanelScroll / _longPanelMaxScroll)
+        : 0;
+    public bool LongPanelHasMoreAbove => _longPanelActive && _longPanelScroll > 0.5f;
+    public bool LongPanelHasMoreBelow => _longPanelActive && _longPanelScroll < _longPanelMaxScroll - 0.5f;
     public bool ZoomTest { get; set; }
     /// <summary>硬看门狗：N 秒后强制请求关窗。在渲染循环内检查（Render 优先级），
     /// 不依赖 DispatcherTimer——UI 线程被渲染占满时 Background 级定时器会饿死，永远不触发。</summary>
@@ -399,10 +428,48 @@ public sealed class ReaderCanvas : IDisposable
         _panelCursor = at;
         _panelPanX = 0; _panelPanY = 0;
         _lastGoodPanel = -1;
+        _lastEvictPage = -1;
         _panelSkip = 0;
+        // 连续模式进入分格时若正落在某个超长格内部，从同一源位置接着读，而不是跳回格首。
+        // 页漫或没有精确页内位置时仍落在格首；普通格不使用这个待机值。
+        if (localFrac >= 0f) SetLongPanelPending(at, false, currentPage, localFrac);
+        else SetLongPanelPending(at);
+        RefreshLongPanelState();
         SyncPanelPage();
         Log.W($"进入分格模式：{_panels.Count} 格 / {_store.Count} 页，当前第 {_panelCursor + 1} 格（页 {_panels[_panelCursor].PageIndex + 1}），" +
               $"原状态 {prevModeName} {prevZoom:F2}x 偏移{prevOffset:F0}");
+        ScheduleSettleRedraw();
+        ForceFullRedraw();
+    }
+
+    /// <summary>逐章分析完成时原位扩充分格列表：保持当前页/格大致位置，不重建阅读器。</summary>
+    public void UpdatePanels(IReadOnlyList<PanelSlice> panels)
+    {
+        if (!_panelMode || panels.Count == 0 || _store.Count == 0) return;
+        int anchorIndex = Math.Clamp(_panelCursor, 0, Math.Max(0, _panels.Count - 1));
+        int page = _panels.Count > 0 ? _panels[anchorIndex].PageIndex : Math.Clamp(_curPageIdx, 0, _store.Count - 1);
+        float frac = _panels.Count > 0 ? _panels[anchorIndex].Y0 : 0f;
+        // 正在超长格里往下读时，原位扩充分格列表要锚在“当前屏幕顶端的源位置”，
+        // 不能只锚格首，否则后台逐章分析一完成就会把读者拉回这一格的开头。
+        if (_longPanelActive && TryGetLongPanelTopSource(out int topPage, out float topFrac))
+        {
+            page = topPage;
+            frac = topFrac;
+        }
+        _panels.Clear();
+        _panels.AddRange(panels);
+        int at = _panels.FindIndex(p => p.Contains(page, frac));
+        if (at < 0) at = _panels.FindIndex(p => p.LastPageIndex >= page);
+        if (at < 0) at = _panels.Count - 1;
+        _panelCursor = at;
+        _panelPanX = 0; _panelPanY = 0;
+        _lastGoodPanel = -1;
+        _lastEvictPage = -1;
+        _panelSkip = 0;
+        SetLongPanelPending(at, false, page, frac);
+        RefreshLongPanelState();
+        SyncPanelPage();
+        Log.W($"分格结果原位更新：{_panels.Count} 格 / {_store.Count} 页，当前第 {_panelCursor + 1} 格");
         ScheduleSettleRedraw();
         ForceFullRedraw();
     }
@@ -418,6 +485,7 @@ public sealed class ReaderCanvas : IDisposable
         _panelPanX = 0; _panelPanY = 0;
         _panelSnapshot = null;
         _lastGoodPanel = -1;
+        ResetLongPanelState();
         if (s is not null)
         {
             _readMode = s.ReadMode;
@@ -438,20 +506,284 @@ public sealed class ReaderCanvas : IDisposable
     public void StepPanel(int dir)
     {
         if (!_panelMode || _panels.Count == 0) return;
-        JumpToPanel(_panelCursor + Math.Sign(dir));
+        int step = Math.Sign(dir);
+        if (step == 0) return;
+        JumpToPanelCore(_panelCursor + step, false);
+    }
+
+    /// <summary>鼠标滚轮入口。普通格维持“一格一次”的原行为；超长格先滚格内，
+    /// 到达本格顶部/底部后才换格，向后越过格首时上一超长格从尾部进入，接得上反向滚动。</summary>
+    public void PanelWheel(int wheelDelta, float wheelPx)
+    {
+        if (!_panelMode || _panels.Count == 0 || wheelDelta == 0) return;
+        RefreshLongPanelState();
+        int dir = wheelDelta > 0 ? -1 : 1;
+        if (_longPanelActive)
+        {
+            float amount = Math.Max(1f, Math.Abs(wheelDelta) / 120f * Math.Max(1f, wheelPx));
+            if (ScrollLongPanelPx(dir * amount)) return;
+        }
+        StepPanelForScroll(dir);
+    }
+
+    /// <summary>空格、PgUp/PgDn、上下键入口：普通格按格步进；超长格先按屏幕比例滚动，
+    /// 到边界才换格。screens 的绝对值表示当前视口高度的比例（0.25 小步、0.92/1.0 翻屏）。</summary>
+    public void PanelStepOrScroll(float screens)
+    {
+        if (!_panelMode || _panels.Count == 0 || screens == 0f) return;
+        RefreshLongPanelState();
+        int dir = screens > 0f ? 1 : -1;
+        if (_longPanelActive)
+        {
+            float amount = Math.Max(1f, Math.Abs(screens) * _backH);
+            if (ScrollLongPanelPx(dir * amount)) return;
+        }
+        StepPanelForScroll(dir);
+    }
+
+    private void StepPanelForScroll(int dir)
+    {
+        if (!_panelMode || _panels.Count == 0 || dir == 0) return;
+        int step = Math.Sign(dir);
+        int at = _panelCursor + step;
+        if (at < 0 || at >= _panels.Count) return;
+        // 向前换格落在新格顶部；反向滚轮进入上一格时，若上一格是超长格则落到尾部。
+        JumpToPanelCore(at, step < 0);
     }
 
     public void JumpToPanel(int index)
     {
         if (!_panelMode || _panels.Count == 0) return;
+        JumpToPanelCore(Math.Clamp(index, 0, _panels.Count - 1), false);
+    }
+
+    private bool JumpToPanelCore(int index, bool enterAtBottom, int sourcePage = -1, float sourceFraction = 0f)
+    {
+        if (!_panelMode || _panels.Count == 0) return false;
         int at = Math.Clamp(index, 0, _panels.Count - 1);
-        if (at == _panelCursor) return;
+        if (at == _panelCursor) return false;
         _panelCursor = at;
         _panelPanX = 0; _panelPanY = 0;
         _panelSkip = 0;
+        SetLongPanelPending(at, enterAtBottom, sourcePage, sourceFraction);
+        RefreshLongPanelState();
         SyncPanelPage();
         ScheduleSettleRedraw();
         ForceFullRedraw();
+        return true;
+    }
+
+    private bool ScrollLongPanelPx(float delta)
+    {
+        if (!_longPanelActive || Math.Abs(delta) < 0.001f) return false;
+        if (delta > 0f)
+        {
+            if (_longPanelScroll >= _longPanelMaxScroll - 0.25f) return false;
+            _longPanelScroll = Math.Min(_longPanelMaxScroll, _longPanelScroll + delta);
+        }
+        else
+        {
+            if (_longPanelScroll <= 0.25f) return false;
+            _longPanelScroll = Math.Max(0f, _longPanelScroll + delta);
+        }
+        ForceFullRedraw();
+        return true;
+    }
+
+    private void SetLongPanelPending(int cursor, bool atBottom = false, int sourcePage = -1, float sourceFraction = 0f)
+    {
+        _longPanelPendingCursor = cursor;
+        _longPanelPendingBottom = atBottom;
+        _longPanelPendingPage = sourcePage;
+        _longPanelPendingFraction = sourceFraction;
+    }
+
+    private void ClearLongPanelPending()
+    {
+        _longPanelPendingCursor = -1;
+        _longPanelPendingBottom = false;
+        _longPanelPendingPage = -1;
+        _longPanelPendingFraction = 0f;
+    }
+
+    private void ResetLongPanelState()
+    {
+        _longPanelActive = false;
+        _longPanelCursor = -1;
+        _longPanelScroll = 0f;
+        _longPanelMaxScroll = 0f;
+        _longPanelContentHeight = 0f;
+        _longPanelScale = 0f;
+        _longPanelViewHeight = 0f;
+        ClearLongPanelPending();
+        _lastDrawnLongPanel = false;
+        _lastDrawnLongScroll = float.MinValue;
+        _lastDrawnLongMax = float.MinValue;
+    }
+
+    private static float RemapLongPanelScroll(float oldScroll, float oldMax, float newMax)
+    {
+        if (oldMax <= 0.5f || oldScroll <= 0.5f) return 0f;
+        if (oldScroll >= oldMax - 0.5f) return newMax;
+        return Math.Clamp(oldScroll / oldMax * newMax, 0f, newMax);
+    }
+
+    private bool TryMeasurePanel(PanelSlice slice, out float sourceW, out float sourceH)
+    {
+        sourceW = 0f;
+        sourceH = 0f;
+        foreach (var seg in slice.Segments)
+        {
+            var pg = _store.Peek(seg.PageIndex);
+            if (pg is null || pg.W <= 0 || pg.H <= 0) return false;
+            sourceW = Math.Max(sourceW, pg.W);
+            sourceH += Math.Max(1f,
+                (Math.Clamp(seg.Y1, 0f, 1f) - Math.Clamp(seg.Y0, 0f, 1f)) * pg.H);
+        }
+        return sourceW > 0f && sourceH > 0f;
+    }
+
+    /// <summary>当前屏幕顶边对应的源页 + 页内比例（用于进度保存、结果原位更新时保持读者位置）。
+    /// 只在当前格为超长格时调用；普通格请直接用格首。</summary>
+    private bool TryGetLongPanelTopSource(out int page, out float fraction)
+    {
+        page = -1;
+        fraction = 0f;
+        if (!_panelMode || _panels.Count == 0) return false;
+        var slice = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)];
+        if (!_longPanelActive || _longPanelScale <= 0f)
+        {
+            page = slice.PageIndex;
+            fraction = slice.Y0;
+            return true;
+        }
+
+        float scroll = Math.Clamp(_longPanelScroll, 0f, Math.Max(0f, _longPanelMaxScroll));
+        float cumulative = 0f;
+        for (int i = 0; i < slice.Segments.Count; i++)
+        {
+            var seg = slice.Segments[i];
+            var pg = _store.Peek(seg.PageIndex);
+            if (pg is null || pg.W <= 0 || pg.H <= 0) continue;
+            float cropH = Math.Max(1f,
+                (Math.Clamp(seg.Y1, 0f, 1f) - Math.Clamp(seg.Y0, 0f, 1f)) * pg.H);
+            float displayH = cropH * _longPanelScale;
+            float localTop = (scroll - cumulative) / _longPanelScale;
+            if (localTop < cropH - 0.01f || i == slice.Segments.Count - 1)
+            {
+                page = seg.PageIndex;
+                fraction = Math.Clamp(seg.Y0 + Math.Clamp(localTop / pg.H, 0f, seg.Y1 - seg.Y0),
+                    seg.Y0, seg.Y1);
+                return true;
+            }
+            cumulative += displayH;
+        }
+        return false;
+    }
+
+    /// <summary>把“某页页内位置”换算成当前超长格内的纵向滚动像素；不在该格时返回 0。</summary>
+    private float ScrollForSourceInPanel(PanelSlice slice, int page, float fraction, float scale)
+    {
+        if (scale <= 0f || fraction < 0f) return 0f;
+        float cumulative = 0f;
+        foreach (var seg in slice.Segments)
+        {
+            var pg = _store.Peek(seg.PageIndex);
+            if (pg is null || pg.W <= 0 || pg.H <= 0) continue;
+            float cropH = Math.Max(1f,
+                (Math.Clamp(seg.Y1, 0f, 1f) - Math.Clamp(seg.Y0, 0f, 1f)) * pg.H);
+            float displayH = cropH * scale;
+            if (seg.PageIndex == page && fraction >= seg.Y0 - 0.0001f && fraction <= seg.Y1 + 0.0001f)
+            {
+                float rel = seg.Y1 > seg.Y0
+                    ? Math.Clamp((fraction - seg.Y0) / (seg.Y1 - seg.Y0), 0f, 1f)
+                    : 0f;
+                return cumulative + rel * displayH;
+            }
+            cumulative += displayH;
+        }
+        return 0f;
+    }
+
+    private float PendingLongPanelScroll(int cursor, float scale)
+    {
+        if (_longPanelPendingPage < 0 || _longPanelPendingFraction < 0f) return 0f;
+        return ScrollForSourceInPanel(_panels[cursor], _longPanelPendingPage, _longPanelPendingFraction, scale);
+    }
+
+    /// <summary>按当前格与当前视口刷新超长格状态。每帧、换格、重排后调用；普通格立即清空状态且零副作用。
+    /// 同一超长格遇到窗口/解码尺寸变化时按滚动比例重映射，顶部和底部分别精确保持顶端和末端。</summary>
+    private void RefreshLongPanelState()
+    {
+        if (!_panelMode || _panels.Count == 0 || _backW <= 0 || _backH <= 0)
+        {
+            _longPanelActive = false;
+            _longPanelScroll = 0f;
+            _longPanelMaxScroll = 0f;
+            _longPanelContentHeight = 0f;
+            _longPanelScale = 0f;
+            _longPanelViewHeight = 0f;
+            ClearLongPanelPending();
+            return;
+        }
+
+        _panelCursor = Math.Clamp(_panelCursor, 0, _panels.Count - 1);
+        int cursor = _panelCursor;
+        if (_longPanelPendingCursor >= 0 && _longPanelPendingCursor != cursor)
+            ClearLongPanelPending();
+
+        bool hasGeometry = TryMeasurePanel(_panels[cursor], out float sourceW, out float sourceH);
+        var metrics = hasGeometry ? LongPanelLayout.Measure(sourceW, sourceH, _backW, _backH) : default;
+        bool active = hasGeometry && metrics.IsLong;
+        bool sameActive = _longPanelActive && _longPanelCursor == cursor;
+
+        if (active)
+        {
+            bool geometryChanged = sameActive
+                && (Math.Abs(metrics.Height - _longPanelContentHeight) > 0.25f
+                    || Math.Abs(metrics.Scale - _longPanelScale) > 0.0001f
+                    || Math.Abs(_backH - _longPanelViewHeight) > 0.25f
+                    || Math.Abs(metrics.MaxScroll - _longPanelMaxScroll) > 0.25f);
+            bool hasPending = _longPanelPendingCursor == cursor;
+            float next;
+            if (hasPending)
+            {
+                next = _longPanelPendingBottom ? metrics.MaxScroll : PendingLongPanelScroll(cursor, metrics.Scale);
+                ClearLongPanelPending();
+            }
+            else if (geometryChanged)
+                next = RemapLongPanelScroll(_longPanelScroll, _longPanelMaxScroll, metrics.MaxScroll);
+            else if (sameActive)
+                next = Math.Clamp(_longPanelScroll, 0f, metrics.MaxScroll);
+            else
+                next = 0f;
+
+            _longPanelActive = true;
+            _longPanelCursor = cursor;
+            _longPanelScroll = Math.Clamp(next, 0f, metrics.MaxScroll);
+            _longPanelMaxScroll = metrics.MaxScroll;
+            _longPanelContentHeight = metrics.Height;
+            _longPanelScale = metrics.Scale;
+            _longPanelViewHeight = _backH;
+
+            if (!sameActive)
+                Log.W($"超长格阅读：第 {cursor + 1}/{_panels.Count} 格，源高宽比 {sourceH / sourceW:F1}:1，" +
+                      $"原宽 {metrics.RegularWidth:F0}px，放大后 {metrics.Width:F0}px（{metrics.Scale / Math.Max(0.0001f, metrics.RegularScale):F2} 倍），" +
+                      $"内容高 {metrics.Height / Math.Max(1f, _backH):F2} 屏，可滚动 {metrics.MaxScroll:F0}px");
+            else if (geometryChanged)
+                Log.W($"超长格随窗口/解码尺寸重排：第 {cursor + 1} 格，放大后 {metrics.Width:F0}px，" +
+                      $"滚动 {_longPanelScroll:F0}/{metrics.MaxScroll:F0}px");
+            return;
+        }
+
+        if (hasGeometry && _longPanelPendingCursor == cursor) ClearLongPanelPending();
+        _longPanelActive = false;
+        _longPanelCursor = cursor;
+        _longPanelScroll = 0f;
+        _longPanelMaxScroll = 0f;
+        _longPanelContentHeight = 0f;
+        _longPanelScale = 0f;
+        _longPanelViewHeight = _backH;
     }
 
     private void SyncPanelPage()
@@ -476,7 +808,8 @@ public sealed class ReaderCanvas : IDisposable
             string pageText = slice.SpansPages
                 ? $"第 {slice.PageIndex + 1}–{slice.LastPageIndex + 1} / {_store.Count} 页"
                 : $"第 {slice.PageIndex + 1} / {_store.Count} 页";
-            return $"第 {_panelCursor + 1} / {_panels.Count} 格（{pageText}）";
+            string label = $"第 {_panelCursor + 1} / {_panels.Count} 格（{pageText}）";
+            return _longPanelActive ? label + $" · 长格 {LongPanelPercent}%" : label;
         }
     }
 
@@ -667,6 +1000,7 @@ public sealed class ReaderCanvas : IDisposable
         _panelMode = false; _panels.Clear(); _panelCursor = 0; _panelSnapshot = null;
         _panelPanX = _panelPanY = 0; _pagePanX = _pagePanY = 0;
         _lastDrawnPanelMode = false; _lastDrawnPanelCursor = -1; _lastGoodPanel = -1;
+        ResetLongPanelState();
         _pipeline?.Dispose();
         _pipeline = null;
         lock (_store.Gate)
@@ -686,7 +1020,7 @@ public sealed class ReaderCanvas : IDisposable
         _lastGoodPage = -1;
         _lastEvictPage = -1;
         _restoreWarned = false;
-        _lastProgressPage = -1; _lastProgressPanel = -1;
+        _lastProgressPage = -1; _lastProgressPanel = -1; _lastProgressLongScroll = -1;
 
         // 缩放记忆按"整本书"（同一部漫画的各话共享）+ 迁移旧版按章节存的记录
         _bookKey = BookPrefs.ZoomKeyFor(provider.SourcePath);
@@ -725,6 +1059,61 @@ public sealed class ReaderCanvas : IDisposable
         Wake();
     }
 
+    /// <summary>关闭当前漫画：保存进度，释放解码线程、页面仓库、provider 与分格状态。
+    /// D3D 设备保留供下一次打开复用；书库/菜单/空状态由主窗口切换。</summary>
+    public void CloseProvider()
+    {
+        if (_provider is null && _store.Count == 0) return;
+        SaveProgressNow();
+        _panelMode = false;
+        _panels.Clear();
+        _panelCursor = 0;
+        _panelSnapshot = null;
+        _panelPanX = _panelPanY = 0;
+        _pagePanX = _pagePanY = 0;
+        _lastDrawnPanelMode = false;
+        _lastDrawnPanelCursor = -1;
+        _lastGoodPanel = -1;
+        ResetLongPanelState();
+        _panelSkip = 0;
+        _pipeline?.Dispose();
+        _pipeline = null;
+        lock (_store.Gate)
+        {
+            foreach (var p in _store.Pages) foreach (var s in p.Strips) s.Gpu?.Dispose();
+            _store.BuildFrom(Array.Empty<string>());
+        }
+        while (_store.GpuDispose.TryDequeue(out var stale)) stale?.Dispose();
+        _provider?.Dispose();
+        _provider = null;
+        _db = null;
+        _bookId = 0;
+        _chapterId = 0;
+        _chapterIdForPage = null;
+        _bookKey = "";
+        _pendingRestorePage = -1;
+        _pendingRestoreLocal = 0;
+        _restoreWarned = false;
+        _lastProgressPage = -1;
+        _lastProgressPanel = -1;
+        _lastProgressOffset = -1;
+        _lastProgressLongScroll = -1;
+        _lastGoodPage = -1;
+        _lastEvictPage = -1;
+        _curPageIdx = 0;
+        _pageCursor = 0;
+        _offset = 0;
+        _scrollTarget = 0;
+        _zoom = 1f;
+        _hx0 = 0;
+        _totalH = 0;
+        _layoutVer = -1;
+        _layoutForBackW = -1;
+        _firstPaintMs = -1;
+        ForceFullRedraw();
+        Log.W("已关闭当前漫画，解码与分格资源已释放");
+    }
+
     /// <summary>动态解码宽度：跟随窗口物理宽度分 256 桶（避免 resize 抖动导致频繁变化）。</summary>
     private static int DecodeHintFor(int backW) =>
         Math.Clamp((Math.Clamp(backW, 1080, 2560) + 127) / 256 * 256, 1024, 2560);
@@ -755,14 +1144,23 @@ public sealed class ReaderCanvas : IDisposable
         if (_panelMode && _panels.Count > 0)
         {
             var slice = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)];
-            float worldH = _store.Peek(slice.PageIndex)?.WorldH ?? 0f;
+            int savePage = slice.PageIndex;
+            float saveFraction = slice.Y0;
+            // 超长格可能滚了很多屏：把屏幕顶端的源页 + 页内位置写进现有进度字段，
+            // 重开/恢复分格时据此回到同一格内的同一段，而不是回到格首。
+            if (_longPanelActive && TryGetLongPanelTopSource(out int topPage, out float topFraction))
+            {
+                savePage = topPage;
+                saveFraction = topFraction;
+            }
+            float worldH = _store.Peek(savePage)?.WorldH ?? 0f;
             _db.PostProgress(new ProgressSnapshot
             {
                 BookId = _bookId,
-                ChapterId = ChapterIdForPage(slice.PageIndex),
-                PageIndex = slice.PageIndex,
-                // 存格首在该页世界坐标中的位置：重开时据此落回同一格
-                CanvasOffsetPx = Math.Max(0f, slice.Y0 * worldH),
+                ChapterId = ChapterIdForPage(savePage),
+                PageIndex = savePage,
+                // 普通格存格首；超长格存当前视口顶端，重开时据此落回同一格
+                CanvasOffsetPx = Math.Max(0f, saveFraction * worldH),
                 ZoomScale = _panelSnapshot?.Zoom ?? _zoom,
                 Mode = _panelSnapshot?.ReadMode ?? _readMode,
             });
@@ -805,8 +1203,12 @@ public sealed class ReaderCanvas : IDisposable
         if (_panelMode && _panels.Count > 0)
         {
             int n = _store.Count;
-            int pi = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)].PageIndex;
-            int a = Math.Clamp(pi - 2, 0, n - 1), b = Math.Clamp(pi + 2, 0, n - 1);
+            var slice = _panels[Math.Clamp(_panelCursor, 0, _panels.Count - 1)];
+            // 跨页格（尤其跨多页的超长格）每一段都要可画：解码窗口必须覆盖整格，
+            // 不能只看格子的第一页 ±2，否则后面的段永远不解码、整格一直停在占位画面。
+            int pi = Math.Clamp(slice.PageIndex, 0, n - 1);
+            int a = Math.Clamp(slice.PageIndex - 2, 0, n - 1);
+            int b = Math.Clamp(slice.LastPageIndex + 2, 0, n - 1);
             float top = _store.Peek(a)?.WorldY ?? 0;
             var pb = _store.Peek(b);
             float bottom = (pb?.WorldY ?? 0) + (pb?.WorldH ?? _backH);
@@ -966,6 +1368,7 @@ public sealed class ReaderCanvas : IDisposable
         if (_panelMode && _panels.Count > 0)
         {
             _panelCursor = Math.Clamp(_panelCursor, 0, _panels.Count - 1);
+            RefreshLongPanelState();
             SyncPanelPage();
             if (AutoScrollScreensPerSec > 0)
             {
@@ -973,18 +1376,24 @@ public sealed class ReaderCanvas : IDisposable
                 if (_autoPageAcc >= 1.0)
                 {
                     _autoPageAcc = 0;
-                    StepPanel(1);
+                    if (_longPanelActive && _longPanelScroll < _longPanelMaxScroll - 0.5f)
+                        ScrollLongPanelPx(_backH);
+                    else
+                        StepPanel(1);
                 }
             }
-            int pi = _panels[_panelCursor].PageIndex;
-            if (pi != _lastEvictPage)
+            var curSlice = _panels[_panelCursor];
+            int pi = curSlice.PageIndex;
+            if (pi != _lastEvictPage || curSlice.LastPageIndex != _lastEvictPanelLast)
             {
                 _lastEvictPage = pi;
-                int lo = pi - 2, hi = pi + 2;
+                _lastEvictPanelLast = curSlice.LastPageIndex;
+                int lo = curSlice.PageIndex - 2, hi = curSlice.LastPageIndex + 2;
                 if (_lastGoodPanel >= 0 && _lastGoodPanel < _panels.Count)
                 {
-                    int gp = _panels[_lastGoodPanel].PageIndex;
-                    lo = Math.Min(lo, gp - 1); hi = Math.Max(hi, gp + 1);
+                    var goodSlice = _panels[_lastGoodPanel];
+                    lo = Math.Min(lo, goodSlice.PageIndex - 1);
+                    hi = Math.Max(hi, goodSlice.LastPageIndex + 1);
                 }
                 EvictOutsidePages(lo, hi);
             }
@@ -1067,6 +1476,9 @@ public sealed class ReaderCanvas : IDisposable
             || _panelCursor != _lastDrawnPanelCursor
             || _pagePanX != _lastDrawnPagePanX || _pagePanY != _lastDrawnPagePanY
             || _panelPanX != _lastDrawnPanelPanX || _panelPanY != _lastDrawnPanelPanY
+            || _longPanelActive != _lastDrawnLongPanel
+            || Math.Abs(_longPanelScroll - _lastDrawnLongScroll) > 0.01f
+            || Math.Abs(_longPanelMaxScroll - _lastDrawnLongMax) > 0.01f
             || _store.GpuDispose.Count > 0
             || ProbeMagenta;   // 诊断模式每帧都画（观察合成是否随绘制恢复）
         // 翻页后的"补画"：到点强制重绘一次，覆盖可能被抓到的半张帧
@@ -1332,11 +1744,18 @@ public sealed class ReaderCanvas : IDisposable
         }
         if (totalH <= 0f || maxW <= 0f) return;
 
-        float scale = Math.Min(_backW / maxW, _backH * PanelHeightRatio / totalH);
-        scale = Math.Min(scale, PanelMaxUpscale);
+        // 普通格保持原公式：整格按 85% 屏高 contain，最多放大到源像素的 1.5 倍。
+        // 只有当前目标格被判定为超长格时，才按受限的放大比例显示、由 _longPanelScroll 决定纵向视口。
+        // 占位帧（邻近格）永远走普通算法，避免目标尚未就绪时闪现另一个长格的滚动位置。
+        var layout = LongPanelLayout.Measure(maxW, totalH, _backW, _backH);
+        bool longView = !placeholder && _longPanelActive && _panelCursor == drawCursor && layout.IsLong;
+        float scale = longView ? layout.Scale : layout.RegularScale;
         if (scale <= 0f || float.IsNaN(scale)) return;
         float dw = maxW * scale, dh = totalH * scale;
-        float cx = (_backW - dw) / 2f, cy = (_backH - dh) / 2f;
+        float cx = (_backW - dw) / 2f;
+        float cy = longView
+            ? -Math.Clamp(_longPanelScroll, 0f, layout.MaxScroll)
+            : (_backH - dh) / 2f;
 
         BeginSurfaceDraw();
         _ctx!.Clear(new Color4(0.05f, 0.05f, 0.07f, 1f));
@@ -1362,13 +1781,17 @@ public sealed class ReaderCanvas : IDisposable
                 float sy0 = s.Y0, sy1 = s.Y0 + s.H;
                 float iy0 = Math.Max(sy0, cropY0), iy1 = Math.Min(sy1, cropY1);
                 if (iy1 <= iy0) continue;
+                float dy0 = destY + (iy0 - cropY0) * scale;
+                float dy1 = destY + (iy1 - cropY0) * scale;
+                // 超长格整张图有几千甚至上万像素高，但视口只采样当前这一屏；
+                // 完全在视口外的条带不传 GPU、不提交绘制（不影响普通格，它们的条带都在屏内）。
+                if (dy1 <= 0f || dy0 >= _backH) continue;
                 lock (_store.Gate)
                 {
                     if (s.Gpu is null && s.Raw is not null) { s.Gpu = UploadStrip(s); if (s.Gpu is not null) { s.Raw = null; _gpuUploads++; } }
                 }
                 if (s.Gpu is null) { missingStrips++; continue; }
-                var dest = new Vortice.RawRectF(x0, destY + (iy0 - cropY0) * scale,
-                                                x0 + segW, destY + (iy1 - cropY0) * scale);
+                var dest = new Vortice.RawRectF(x0, dy0, x0 + segW, dy1);
                 var src = new Vortice.RawRectF(0, iy0 - sy0, s.W, iy1 - sy0);
                 _ctx.DrawBitmap(s.Gpu, dest, 1f, BitmapInterpolationMode.Linear, src);
                 anyDrawn = true;
@@ -1527,20 +1950,23 @@ public sealed class ReaderCanvas : IDisposable
             Log.W($"[状态] 偏移={_offset:F0}/{_totalH:F0} 缩放={_zoom:F2} 模式={ModeName} 页={_curPageIdx + 1}/{_store.Count} " +
                    $"帧均={_avgFrameMs:F1}ms 帧计(5s)={_statusFrames} 上帧绘制条带={_lastFrameDrawCalls} " +
                    $"GPU条带={_stripsOnGpu} 就绪跳过={_skipNotReady} 补画={_settleDraws} 缺口重解={_gapRedecode} " +
-                   $"内存={Process.GetCurrentProcess().WorkingSet64 / 1048576:F0}MB");
+                   $"内存={Process.GetCurrentProcess().WorkingSet64 / 1048576:F0}MB" +
+                   (_longPanelActive ? $" 长格滚动={_longPanelScroll:F0}/{_longPanelMaxScroll:F0}" : ""));
             _statusFrames = 0;
         }
 
         // 进度快照：只在位置真的变了才推（节流落盘由 LibraryDb 的后台线程负责）
         int panelSnap = _panelMode ? _panelCursor : -1;
+        float longSnap = _longPanelActive ? _longPanelScroll : 0f;
         if (_bookId != 0 && (_curPageIdx != _lastProgressPage || Math.Abs(_offset - _lastProgressOffset) > 8f
-                || panelSnap != _lastProgressPanel)
+                || panelSnap != _lastProgressPanel || Math.Abs(longSnap - _lastProgressLongScroll) > 8f)
             && nowMs - _lastProgressTs > 1500)
         {
             _lastProgressTs = nowMs;
             _lastProgressPage = _curPageIdx;
             _lastProgressOffset = _offset;
             _lastProgressPanel = panelSnap;
+            _lastProgressLongScroll = longSnap;
             PostProgress();
         }
     }
@@ -1633,6 +2059,9 @@ public sealed class ReaderCanvas : IDisposable
         _lastDrawnPanelMode = _panelMode; _lastDrawnPanelCursor = _panelCursor;
         _lastDrawnPagePanX = _pagePanX; _lastDrawnPagePanY = _pagePanY;
         _lastDrawnPanelPanX = _panelPanX; _lastDrawnPanelPanY = _panelPanY;
+        _lastDrawnLongPanel = _longPanelActive;
+        _lastDrawnLongScroll = _longPanelScroll;
+        _lastDrawnLongMax = _longPanelMaxScroll;
         _frames++;
 
         double frameMs = dt * 1000;
@@ -1963,7 +2392,14 @@ public sealed class ReaderCanvas : IDisposable
 
     public void PanPhysical(float dxPx, float dyPx)
     {
-        if (_panelMode) return;   // 分格按整格居中显示，不需要拖拽
+        if (_panelMode)
+        {
+            // 普通格仍按整格居中显示、不响应拖拽；只有纵向超长格允许上下拖，
+            // 直接跟手移动滚动量（横向不移动，长格始终居中）。
+            RefreshLongPanelState();
+            if (_longPanelActive && Math.Abs(dyPx) >= 0.001f) ScrollLongPanelPx(-dyPx);
+            return;
+        }
         if (_readMode != 0)
         {
             // 页漫：放大后内容超出窗口时可上下左右拖动（缩放后的包围盒由绘制帧夹取）
@@ -2100,16 +2536,3 @@ internal static class Win32
     [System.Runtime.InteropServices.DllImport("gdi32.dll")]
     public static extern int GetDIBits(IntPtr hdc, IntPtr bmp, uint start, uint lines, byte[]? bits, ref BITMAPINFOHEADER bi, uint usage);
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

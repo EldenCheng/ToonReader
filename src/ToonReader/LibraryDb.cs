@@ -76,7 +76,8 @@ public sealed class LibraryDb : IDisposable
                  meta_json TEXT,
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL,
-                 in_library INTEGER NOT NULL DEFAULT 0);");
+                 in_library INTEGER NOT NULL DEFAULT 0,
+                 cover_is_custom INTEGER NOT NULL DEFAULT 0);");
         Exec(@"CREATE TABLE IF NOT EXISTS Chapter(
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  book_id INTEGER NOT NULL,
@@ -114,7 +115,23 @@ public sealed class LibraryDb : IDisposable
                  decision INTEGER NOT NULL,
                  file_fingerprint TEXT,
                  updated_at TEXT NOT NULL);");
+        Exec(@"CREATE TABLE IF NOT EXISTS Bookmark(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 book_id INTEGER NOT NULL,
+                 chapter_id INTEGER NOT NULL DEFAULT 0,
+                 chapter_label TEXT,
+                 chapter_title TEXT,
+                 page_in_chapter INTEGER NOT NULL DEFAULT 0,
+                 global_page_index INTEGER NOT NULL DEFAULT 0,
+                 chapter_page_count INTEGER NOT NULL DEFAULT 0,
+                 note TEXT,
+                 thumb_file TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL);");
+        Exec("CREATE INDEX IF NOT EXISTS IX_Bookmark_Book ON Bookmark(book_id);");
+        Exec("CREATE INDEX IF NOT EXISTS IX_Bookmark_Chapter ON Bookmark(chapter_id);");
         MigrateSchema();
+        CleanupOrphanData(pruneDirectOpenDays: 30);
         _running = true;
         _lastFlushTs = Environment.TickCount64;
         _writer = new Thread(WriterLoop) { IsBackground = true, Name = "LibraryDbWriter" };
@@ -126,25 +143,24 @@ public sealed class LibraryDb : IDisposable
     /// 这样以后手工建档的真实章不会撞 UNIQUE(book_id,file_path)；章 id 不变，旧进度与分格缓存继续有效。</summary>
     private void MigrateSchema()
     {
-        bool hasBookColumn = ColumnExists("Book", "in_library");
-        bool hasChapterColumn = ColumnExists("Chapter", "is_source");
-        if (hasBookColumn && hasChapterColumn)
+        bool addInLibrary = !ColumnExists("Book", "in_library");
+        bool addIsSource = !ColumnExists("Chapter", "is_source");
+        bool addCoverCustom = !ColumnExists("Book", "cover_is_custom");
+        if (!addInLibrary && !addIsSource && !addCoverCustom)
         {
-            using var v = _conn!.CreateCommand();
-            v.CommandText = "PRAGMA user_version=3;";
-            v.ExecuteNonQuery();
+            SetSchemaVersion(4);
             return;
         }
 
         using var tx = _conn!.BeginTransaction();
-        if (!hasBookColumn)
+        if (addInLibrary)
         {
             using var a = _conn.CreateCommand();
             a.Transaction = tx;
             a.CommandText = "ALTER TABLE Book ADD COLUMN in_library INTEGER NOT NULL DEFAULT 0;";
             a.ExecuteNonQuery();
         }
-        if (!hasChapterColumn)
+        if (addIsSource)
         {
             using (var a = _conn.CreateCommand())
             {
@@ -170,13 +186,27 @@ public sealed class LibraryDb : IDisposable
                 u.ExecuteNonQuery();
             }
         }
+        if (addCoverCustom)
+        {
+            using var a = _conn.CreateCommand();
+            a.Transaction = tx;
+            a.CommandText = "ALTER TABLE Book ADD COLUMN cover_is_custom INTEGER NOT NULL DEFAULT 0;";
+            a.ExecuteNonQuery();
+        }
         using (var v = _conn.CreateCommand())
         {
             v.Transaction = tx;
-            v.CommandText = "PRAGMA user_version=3;";
+            v.CommandText = "PRAGMA user_version=4;";
             v.ExecuteNonQuery();
         }
         tx.Commit();
+    }
+
+    private void SetSchemaVersion(int version)
+    {
+        using var v = _conn!.CreateCommand();
+        v.CommandText = $"PRAGMA user_version={version};";
+        v.ExecuteNonQuery();
     }
 
     private bool ColumnExists(string table, string column)
@@ -411,6 +441,9 @@ public sealed class LibraryDb : IDisposable
         public string? MetaJson;
         public long? CoverChapterId;
         public bool InLibrary;
+        public bool CoverIsCustom;
+        public string? CreatedAt;
+        public string? UpdatedAt;
         public string? ProgressUpdatedAt;
         public string? HistoryAt;
         public ProgressSnapshot? Progress;
@@ -436,10 +469,11 @@ public sealed class LibraryDb : IDisposable
         InLibrary = !r.IsDBNull(6) && r.GetInt64(6) != 0,
         CreatedAt = r.IsDBNull(7) ? null : r.GetString(7),
         UpdatedAt = r.IsDBNull(8) ? null : r.GetString(8),
+        CoverIsCustom = !r.IsDBNull(9) && r.GetInt64(9) != 0,
     };
 
     private const string BookRowSelect =
-        "SELECT id,root_path,title,author,meta_json,cover_chapter_id,in_library,created_at,updated_at FROM Book";
+        "SELECT id,root_path,title,author,meta_json,cover_chapter_id,in_library,created_at,updated_at,cover_is_custom FROM Book";
 
     public LibraryBookRow? FindBookByRootPath(string rootPath)
     {
@@ -605,6 +639,7 @@ public sealed class LibraryDb : IDisposable
                         fix.Parameters.AddWithValue("$old", id);
                         fix.ExecuteNonQuery();
                     }
+                    DeleteChapterAuxUnlocked(tx, id);
                     using var del = _conn.CreateCommand();
                     del.Transaction = tx;
                     del.CommandText = "DELETE FROM Chapter WHERE id=$id;";
@@ -639,6 +674,31 @@ public sealed class LibraryDb : IDisposable
                 try { tx.Rollback(); } catch { }
                 throw;
             }
+        }
+    }
+
+    private void DeleteChapterAuxUnlocked(SqliteTransaction tx, long chapterId)
+    {
+        using (var cache = _conn!.CreateCommand())
+        {
+            cache.Transaction = tx;
+            cache.CommandText = "DELETE FROM PanelCache WHERE chapter_id=$id;";
+            cache.Parameters.AddWithValue("$id", chapterId);
+            cache.ExecuteNonQuery();
+        }
+        using (var mode = _conn.CreateCommand())
+        {
+            mode.Transaction = tx;
+            mode.CommandText = "DELETE FROM PanelModeDecision WHERE chapter_id=$id;";
+            mode.Parameters.AddWithValue("$id", chapterId);
+            mode.ExecuteNonQuery();
+        }
+        using (var bookmark = _conn.CreateCommand())
+        {
+            bookmark.Transaction = tx;
+            bookmark.CommandText = "DELETE FROM Bookmark WHERE chapter_id=$id;";
+            bookmark.Parameters.AddWithValue("$id", chapterId);
+            bookmark.ExecuteNonQuery();
         }
     }
 
@@ -723,6 +783,7 @@ public sealed class LibraryDb : IDisposable
         using (var q = _conn!.CreateCommand())
         {
             q.CommandText = $@"SELECT b.id,b.root_path,b.title,b.author,b.meta_json,b.cover_chapter_id,b.in_library,
+                                      b.created_at,b.updated_at,b.cover_is_custom,
                                       p.chapter_id,p.page_index,p.canvas_offset_px,p.zoom_scale,p.mode,p.updated_at,
                                       h.last_read_at
                                FROM Book b
@@ -743,19 +804,22 @@ public sealed class LibraryDb : IDisposable
                     MetaJson = r.IsDBNull(4) ? null : r.GetString(4),
                     CoverChapterId = r.IsDBNull(5) ? null : r.GetInt64(5),
                     InLibrary = !r.IsDBNull(6) && r.GetInt64(6) != 0,
-                    ProgressUpdatedAt = r.IsDBNull(12) ? null : r.GetString(12),
-                    HistoryAt = r.IsDBNull(13) ? null : r.GetString(13),
+                    CreatedAt = r.IsDBNull(7) ? null : r.GetString(7),
+                    UpdatedAt = r.IsDBNull(8) ? null : r.GetString(8),
+                    CoverIsCustom = !r.IsDBNull(9) && r.GetInt64(9) != 0,
+                    ProgressUpdatedAt = r.IsDBNull(15) ? null : r.GetString(15),
+                    HistoryAt = r.IsDBNull(16) ? null : r.GetString(16),
                 };
-                if (!r.IsDBNull(8))
+                if (!r.IsDBNull(11))
                 {
                     baseRow.Progress = new ProgressSnapshot
                     {
                         BookId = baseRow.Id,
-                        ChapterId = r.IsDBNull(7) ? 0 : r.GetInt64(7),
-                        PageIndex = r.GetInt32(8),
-                        CanvasOffsetPx = (float)r.GetDouble(9),
-                        ZoomScale = (float)r.GetDouble(10),
-                        Mode = r.GetInt32(11),
+                        ChapterId = r.IsDBNull(10) ? 0 : r.GetInt64(10),
+                        PageIndex = r.GetInt32(11),
+                        CanvasOffsetPx = (float)r.GetDouble(12),
+                        ZoomScale = (float)r.GetDouble(13),
+                        Mode = r.GetInt32(14),
                     };
                 }
                 bases.Add(baseRow);
@@ -820,6 +884,7 @@ public sealed class LibraryDb : IDisposable
             }
 
             var meta = LibraryMeta.FromJson(b.MetaJson);
+            int totalPages = chapters.Sum(c => Math.Max(0, c.EntryCount));
             result.Add(new LibraryBookInfo
             {
                 Id = b.Id,
@@ -831,11 +896,14 @@ public sealed class LibraryDb : IDisposable
                 CoverChapterId = b.CoverChapterId,
                 Progress = b.Progress,
                 LastReadAt = ParseDbTime(b.HistoryAt) ?? ParseDbTime(b.ProgressUpdatedAt),
+                CreatedAt = ParseDbTime(b.CreatedAt) ?? ParseDbTime(b.UpdatedAt),
+                CoverIsCustom = b.CoverIsCustom,
                 ChapterCount = chapters.Count,
                 CurrentChapterId = currentId,
                 CurrentChapterLabel = currentLabel,
                 CurrentPage = currentPage,
                 CurrentChapterPages = currentPages,
+                TotalPages = totalPages,
             });
         }
         return result;
@@ -992,6 +1060,296 @@ public sealed class LibraryDb : IDisposable
             }
             catch (Exception ex) { Log.W($"分格缓存清理失败：{ex.Message}"); }
         }
+    }
+
+    // ---------- 书签 ----------
+
+    public long AddBookmark(long bookId, long chapterId, string? chapterLabel, string? chapterTitle,
+        int pageInChapter, int chapterPageCount, int globalPageIndex, string? note, string? thumbFile)
+    {
+        if (_conn is null) return 0;
+        lock (_conn)
+        {
+            string now = NowIso();
+            using var ins = _conn.CreateCommand();
+            ins.CommandText = @"INSERT INTO Bookmark(book_id,chapter_id,chapter_label,chapter_title,
+                                      page_in_chapter,global_page_index,chapter_page_count,note,thumb_file,
+                                      created_at,updated_at)
+                                VALUES($b,$c,$l,$t,$p,$g,$pc,$n,$f,$created,$updated);
+                                SELECT last_insert_rowid();";
+            ins.Parameters.AddWithValue("$b", bookId);
+            ins.Parameters.AddWithValue("$c", chapterId);
+            ins.Parameters.AddWithValue("$l", (object?)chapterLabel ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$t", (object?)chapterTitle ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$p", Math.Max(0, pageInChapter));
+            ins.Parameters.AddWithValue("$g", Math.Max(0, globalPageIndex));
+            ins.Parameters.AddWithValue("$pc", Math.Max(0, chapterPageCount));
+            ins.Parameters.AddWithValue("$n", (object?)NormalizeNote(note) ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$f", (object?)thumbFile ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$created", now);
+            ins.Parameters.AddWithValue("$updated", now);
+            return (long)(ins.ExecuteScalar() ?? 0L);
+        }
+    }
+
+    public List<LibraryBookmarkInfo> GetBookmarks(long bookId)
+    {
+        var list = new List<LibraryBookmarkInfo>();
+        if (_conn is null) return list;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = @"SELECT id,book_id,chapter_id,chapter_label,chapter_title,page_in_chapter,
+                                     global_page_index,chapter_page_count,note,thumb_file,created_at,updated_at
+                              FROM Bookmark WHERE book_id=$b ORDER BY created_at DESC,id DESC;";
+            q.Parameters.AddWithValue("$b", bookId);
+            using var r = q.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new LibraryBookmarkInfo
+                {
+                    Id = r.GetInt64(0),
+                    BookId = r.GetInt64(1),
+                    ChapterId = r.GetInt64(2),
+                    ChapterLabel = r.IsDBNull(3) ? "" : r.GetString(3),
+                    ChapterTitle = r.IsDBNull(4) ? "" : r.GetString(4),
+                    PageInChapter = r.IsDBNull(5) ? 0 : r.GetInt32(5),
+                    GlobalPageIndex = r.IsDBNull(6) ? 0 : r.GetInt32(6),
+                    ChapterPageCount = r.IsDBNull(7) ? 0 : r.GetInt32(7),
+                    Note = r.IsDBNull(8) ? null : r.GetString(8),
+                    ThumbFile = r.IsDBNull(9) ? null : r.GetString(9),
+                    CreatedAt = ParseDbTime(r.IsDBNull(10) ? null : r.GetString(10)) ?? DateTime.MinValue,
+                    UpdatedAt = ParseDbTime(r.IsDBNull(11) ? null : r.GetString(11)) ?? DateTime.MinValue,
+                });
+            }
+        }
+        return list;
+    }
+
+    public bool UpdateBookmarkNote(long bookmarkId, string? note)
+    {
+        if (_conn is null) return false;
+        lock (_conn)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE Bookmark SET note=$n, updated_at=$now WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$n", (object?)NormalizeNote(note) ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$now", NowIso());
+            cmd.Parameters.AddWithValue("$id", bookmarkId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    /// <summary>删除一枚书签，返回其缩略图文件名（由调用方删除磁盘文件）。</summary>
+    public string? DeleteBookmark(long bookmarkId)
+    {
+        if (_conn is null) return null;
+        lock (_conn)
+        {
+            string? thumb = null;
+            using (var q = _conn.CreateCommand())
+            {
+                q.CommandText = "SELECT thumb_file FROM Bookmark WHERE id=$id;";
+                q.Parameters.AddWithValue("$id", bookmarkId);
+                var got = q.ExecuteScalar();
+                if (got is string s && !string.IsNullOrWhiteSpace(s)) thumb = s;
+            }
+            using var del = _conn.CreateCommand();
+            del.CommandText = "DELETE FROM Bookmark WHERE id=$id;";
+            del.Parameters.AddWithValue("$id", bookmarkId);
+            del.ExecuteNonQuery();
+            return thumb;
+        }
+    }
+
+    private static string? NormalizeNote(string? note)
+    {
+        if (string.IsNullOrWhiteSpace(note)) return null;
+        string trimmed = note.Trim();
+        return trimmed.Length > 4000 ? trimmed[..4000] : trimmed;
+    }
+
+    // ---------- 书库删除 / 派生资源清理 ----------
+
+    /// <summary>从书库删除一本书及其进度、书签、分格缓存；绝不删除源漫画文件。</summary>
+    public LibraryDeleteResult DeleteLibraryBook(long bookId)
+    {
+        if (_conn is null) return new LibraryDeleteResult();
+        lock (_conn)
+        {
+            bool exists;
+            using (var check = _conn.CreateCommand())
+            {
+                check.CommandText = "SELECT 1 FROM Book WHERE id=$id AND in_library=1 LIMIT 1;";
+                check.Parameters.AddWithValue("$id", bookId);
+                exists = check.ExecuteScalar() is not null;
+            }
+            if (!exists) return new LibraryDeleteResult();
+
+            var thumbs = new List<string>();
+            using var tx = _conn.BeginTransaction();
+            try
+            {
+                using (var q = _conn.CreateCommand())
+                {
+                    q.Transaction = tx;
+                    q.CommandText = @"SELECT thumb_file FROM Bookmark
+                                      WHERE book_id=$b AND thumb_file IS NOT NULL AND thumb_file<>'';";
+                    q.Parameters.AddWithValue("$b", bookId);
+                    using var r = q.ExecuteReader();
+                    while (r.Read()) thumbs.Add(r.GetString(0));
+                }
+                string[] sql =
+                {
+                    "DELETE FROM PanelCache WHERE chapter_id IN (SELECT id FROM Chapter WHERE book_id=$b);",
+                    "DELETE FROM PanelModeDecision WHERE chapter_id IN (SELECT id FROM Chapter WHERE book_id=$b);",
+                    "DELETE FROM Bookmark WHERE book_id=$b;",
+                    "DELETE FROM ReadProgress WHERE book_id=$b;",
+                    "DELETE FROM ReadHistory WHERE book_id=$b;",
+                    "DELETE FROM Chapter WHERE book_id=$b;",
+                    "DELETE FROM Book WHERE id=$b AND in_library=1;",
+                };
+                foreach (var text in sql)
+                {
+                    using var cmd = _conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = text;
+                    cmd.Parameters.AddWithValue("$b", bookId);
+                    cmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+                return new LibraryDeleteResult { Deleted = true, ThumbFiles = thumbs };
+            }
+            catch
+            {
+                try { tx.Rollback(); } catch { }
+                throw;
+            }
+        }
+    }
+
+    public void MarkCoverCustom(long bookId, bool custom)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE Book SET cover_is_custom=$c, updated_at=$now WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$c", custom ? 1 : 0);
+            cmd.Parameters.AddWithValue("$now", NowIso());
+            cmd.Parameters.AddWithValue("$id", bookId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>启动时清理孤立记录，并回收非书库直开书超过 30 天的旧分格缓存（书库缓存保留）。</summary>
+    public void CleanupOrphanData(int pruneDirectOpenDays = 30)
+    {
+        if (_conn is null) return;
+        lock (_conn)
+        {
+            try
+            {
+                using var tx = _conn.BeginTransaction();
+                int changed = 0;
+                string[] orphanSql =
+                {
+                    "DELETE FROM PanelCache WHERE chapter_id NOT IN (SELECT id FROM Chapter);",
+                    "DELETE FROM PanelModeDecision WHERE chapter_id NOT IN (SELECT id FROM Chapter);",
+                    "DELETE FROM Bookmark WHERE book_id NOT IN (SELECT id FROM Book) OR (chapter_id<>0 AND chapter_id NOT IN (SELECT id FROM Chapter));",
+                    "DELETE FROM ReadProgress WHERE book_id NOT IN (SELECT id FROM Book);",
+                    "DELETE FROM ReadHistory WHERE book_id NOT IN (SELECT id FROM Book);",
+                };
+                foreach (var text in orphanSql)
+                {
+                    using var cmd = _conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = text;
+                    changed += cmd.ExecuteNonQuery();
+                }
+                if (pruneDirectOpenDays > 0)
+                {
+                    string cutoff = DateTime.UtcNow.AddDays(-pruneDirectOpenDays).ToString("O");
+                    using (var c = _conn.CreateCommand())
+                    {
+                        c.Transaction = tx;
+                        c.CommandText = @"DELETE FROM PanelCache WHERE analyzed_at < $cut
+                                          AND chapter_id IN (SELECT c.id FROM Chapter c JOIN Book b ON b.id=c.book_id
+                                                             WHERE b.in_library=0);";
+                        c.Parameters.AddWithValue("$cut", cutoff);
+                        changed += c.ExecuteNonQuery();
+                    }
+                    using (var c = _conn.CreateCommand())
+                    {
+                        c.Transaction = tx;
+                        c.CommandText = @"DELETE FROM PanelModeDecision WHERE updated_at < $cut
+                                          AND chapter_id IN (SELECT c.id FROM Chapter c JOIN Book b ON b.id=c.book_id
+                                                             WHERE b.in_library=0);";
+                        c.Parameters.AddWithValue("$cut", cutoff);
+                        changed += c.ExecuteNonQuery();
+                    }
+                }
+                tx.Commit();
+                if (changed > 0) Log.W($"分格/阅读孤立缓存已清理 {changed} 条");
+            }
+            catch (Exception ex) { Log.W($"孤立缓存清理失败：{ex.Message}"); }
+        }
+    }
+
+    public PanelCacheStats GetPanelCacheStats()
+    {
+        if (_conn is null) return new PanelCacheStats();
+        lock (_conn)
+        {
+            int pages = 0, chapters = 0, decisions = 0;
+            long bytes = 0;
+            using (var q = _conn.CreateCommand())
+            {
+                q.CommandText = @"SELECT COUNT(*),COUNT(DISTINCT chapter_id),COALESCE(SUM(LENGTH(gaps_json)),0)
+                                  FROM PanelCache;";
+                using var r = q.ExecuteReader();
+                if (r.Read())
+                {
+                    pages = r.GetInt32(0);
+                    chapters = r.GetInt32(1);
+                    bytes = r.GetInt64(2);
+                }
+            }
+            using (var q = _conn.CreateCommand())
+            {
+                q.CommandText = "SELECT COUNT(*) FROM PanelModeDecision;";
+                decisions = Convert.ToInt32(q.ExecuteScalar() ?? 0);
+            }
+            return new PanelCacheStats { Pages = pages, Chapters = chapters, Decisions = decisions, JsonBytes = bytes };
+        }
+    }
+
+    public HashSet<long> GetAllBookIds()
+    {
+        var ids = new HashSet<long>();
+        if (_conn is null) return ids;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = "SELECT id FROM Book;";
+            using var r = q.ExecuteReader();
+            while (r.Read()) ids.Add(r.GetInt64(0));
+        }
+        return ids;
+    }
+
+    public HashSet<string> GetBookmarkThumbFiles()
+    {
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_conn is null) return files;
+        lock (_conn)
+        {
+            using var q = _conn.CreateCommand();
+            q.CommandText = "SELECT thumb_file FROM Bookmark WHERE thumb_file IS NOT NULL AND thumb_file<>'';";
+            using var r = q.ExecuteReader();
+            while (r.Read()) files.Add(r.GetString(0));
+        }
+        return files;
     }
 
     // ---------- 全局设置（键值 JSON） ----------

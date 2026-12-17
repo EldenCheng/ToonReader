@@ -126,7 +126,7 @@ public static class PanelAnalyzer
     public const double DefaultNearRatio = 0.98;
     public const int DefaultMinNearGap = 20;
     /// <summary>间隙检测算法版本；间隙语义改变时加一。旧缓存没有版本字段（0）会失效重扫。</summary>
-    public const int DetectorVersion = 2;
+    public const int DetectorVersion = 4;
 
     // 页面底部独立水印带：高度小、整带墨量低、左右两端都有字/标。页尾站点水印只占
     // 很小面积且不是剧情；保留它既会多出一个无意义的小格，也可能把相邻页误接起来。
@@ -397,30 +397,48 @@ public static class PanelAnalyzer
         Action<int, int>? progress, CancellationToken token,
         int tolerance = DefaultTolerance, int minGap = DefaultMinGap)
     {
-        int total = provider.Pages.Count;
+        var pages = AnalyzeRangeCore(provider, 0, provider.Pages.Count, progress, token, tolerance, minGap);
+        return BuildResult(fingerprint, pages);
+    }
+
+    /// <summary>只分析一段连续页（通常是一章）。页脚重复标识只在本段内聚类；
+    /// 返回的 PageIndex 是来源里的全局页号，可直接与其它章的结果合并。</summary>
+    public static List<PanelPageGaps> AnalyzeRange(IPageProvider provider, int startPage, int pageCount,
+        Action<int, int>? progress, CancellationToken token,
+        int tolerance = DefaultTolerance, int minGap = DefaultMinGap)
+    {
+        if (startPage < 0 || pageCount < 0 || startPage + pageCount > provider.Pages.Count)
+            throw new ArgumentOutOfRangeException(nameof(startPage));
+        return AnalyzeRangeCore(provider, startPage, pageCount, progress, token, tolerance, minGap);
+    }
+
+    private static List<PanelPageGaps> AnalyzeRangeCore(IPageProvider provider, int startPage, int total,
+        Action<int, int>? progress, CancellationToken token,
+        int tolerance, int minGap)
+    {
         var pages = new List<PanelPageGaps>(total);
+        // 页脚重复标识只在章节内聚类，像素用完即丢；真正生效的是被吸收的间隙。
+        var footerMarks = new List<FooterMarkCandidate>();
+        var removedByPage = new int[total];
+        int removedFalseGaps = 0;
         for (int i = 0; i < total; i++)
         {
             token.ThrowIfCancellationRequested();
             byte[]? buf = null;
             try
             {
-                using var stream = provider.OpenPage(i);
-                var bi = new BitmapImage();
-                bi.BeginInit();
-                bi.StreamSource = stream;
-                bi.CacheOption = BitmapCacheOption.OnLoad;
-                bi.EndInit();
-                bi.Freeze();
-
-                var fcb = new FormatConvertedBitmap(bi, PixelFormats.Bgra32, null, 0);
-                fcb.Freeze();
-                int w = fcb.PixelWidth, h = fcb.PixelHeight, stride = w * 4;
-                if (w <= 0 || h <= 0) throw new InvalidDataException($"非法尺寸 {w}x{h}");
-
-                buf = ArrayPool<byte>.Shared.Rent(stride * h);
-                fcb.CopyPixels(buf, stride, 0);
+                int pageIndex = startPage + i;
+                buf = DecodePage(provider, pageIndex, out int w, out int h);
+                int stride = w * 4;
                 var gaps = DetectGaps(buf, w, h, stride, tolerance, minGap);
+                // 二次复核只删"同一对象内部"的假间隙，并把页尾小条交给章级聚类。
+                // 先看原始页尾条：它若是重复水印，后面的无桥合并不能把它和上方拟声词接走。
+                var footerProbe = PanelCleanup.TryCollectFooterMark(gaps, buf, w, h, stride, tolerance, i);
+                removedByPage[i] = PanelCleanup.RemoveFalseGaps(gaps, buf, w, h, stride, tolerance,
+                    footerProbe?.Y0 ?? -1);
+                removedFalseGaps += removedByPage[i];
+                var footerMark = PanelCleanup.TryCollectFooterMark(gaps, buf, w, h, stride, tolerance, i);
+                if (footerMark is not null) footerMarks.Add(footerMark);
                 pages.Add(new PanelPageGaps
                 {
                     PageIndex = i,
@@ -432,7 +450,7 @@ public static class PanelAnalyzer
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                Log.W($"分格分析 page#{i + 1} 失败，按整页一格处理：{ex.Message}");
+                Log.W($"分格分析 page#{startPage + i + 1} 失败，按整页一格处理：{ex.Message}");
                 pages.Add(new PanelPageGaps
                 {
                     PageIndex = i,
@@ -446,7 +464,73 @@ public static class PanelAnalyzer
             }
             progress?.Invoke(i + 1, total);
         }
-        return BuildResult(fingerprint, pages);
+        int removedFooterMarks = PanelCleanup.RemoveRepeatedFooterMarks(pages, footerMarks);
+        // 无桥合并在页尾候选处暂时让了路，免得把真正的重复水印接进上方内容。
+        // 聚类后确认不是水印的候选，再让这些页按正常路径合一次；只有少数页需要重解码。
+        foreach (var candidate in footerMarks)
+        {
+            if (!PanelCleanup.FooterRunStillPresent(pages[candidate.PageIndex], candidate.Y0, candidate.Y1))
+                continue;
+            token.ThrowIfCancellationRequested();
+            byte[]? buf = null;
+            try
+            {
+                buf = DecodePage(provider, startPage + candidate.PageIndex, out int w, out int h);
+                int stride = w * 4;
+                var gaps = DetectGaps(buf, w, h, stride, tolerance, minGap);
+                int removedHere = PanelCleanup.RemoveFalseGaps(gaps, buf, w, h, stride, tolerance);
+                removedFalseGaps += Math.Max(0, removedHere - removedByPage[candidate.PageIndex]);
+                var page = pages[candidate.PageIndex];
+                page.Gaps = gaps;
+                page.Height = h;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Log.W($"分格复核 page#{startPage + candidate.PageIndex + 1} 补合并失败，保留保守结果：{ex.Message}");
+            }
+            finally
+            {
+                if (buf is not null) ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+        if (removedFalseGaps > 0 || removedFooterMarks > 0)
+            Log.W($"分格复核：删除对象内部假间隙 {removedFalseGaps} 处，吸收重复页尾标识 {removedFooterMarks} 处 " +
+                  $"（候选 {footerMarks.Count}）");
+        if (startPage != 0)
+        {
+            foreach (var page in pages) page.PageIndex += startPage;
+        }
+        return pages;
+    }
+
+    private static byte[] DecodePage(IPageProvider provider, int pageIndex, out int w, out int h)
+    {
+        using var stream = provider.OpenPage(pageIndex);
+        var bi = new BitmapImage();
+        bi.BeginInit();
+        bi.StreamSource = stream;
+        bi.CacheOption = BitmapCacheOption.OnLoad;
+        bi.EndInit();
+        bi.Freeze();
+
+        var fcb = new FormatConvertedBitmap(bi, PixelFormats.Bgra32, null, 0);
+        fcb.Freeze();
+        w = fcb.PixelWidth;
+        h = fcb.PixelHeight;
+        if (w <= 0 || h <= 0) throw new InvalidDataException($"非法尺寸 {w}x{h}");
+        int stride = w * 4;
+        var buf = ArrayPool<byte>.Shared.Rent(stride * h);
+        try
+        {
+            fcb.CopyPixels(buf, stride, 0);
+            return buf;
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            throw;
+        }
     }
 
     public static string SerializePages(List<PanelPageGaps> pages) =>

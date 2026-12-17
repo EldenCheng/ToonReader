@@ -1,10 +1,10 @@
-﻿# 构建便携发布包
+# 构建便携发布包
 #   dist\ToonReader\ToonReader.exe   启动器（系统 csc.exe 编译，.NET Framework 4.8）
 #   dist\ToonReader\app\             程序本体（自包含 .NET 8，约 274 个文件都收在这里）
 #   dist\ToonReader-<版本>-win-x64-portable.zip
-# 用法: tools\build_portable.ps1 [-Version 1.0.1] [-Lite]
+# 用法: tools\build_portable.ps1 [-Version 1.1] [-Lite]
 param(
-    [string]$Version = '1.0.1',
+    [string]$Version = '1.1',
     [switch]$Lite   # 精简版：不带 .NET 运行时（要求目标机装过 .NET 8 Desktop Runtime）
 )
 $ErrorActionPreference = 'Stop'

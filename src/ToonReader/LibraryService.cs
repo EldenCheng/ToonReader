@@ -156,7 +156,7 @@ public static class LibraryService
             db.SyncLibraryChapters(bookId, scanned);
         }
         // 即使章节完全没变，也检查一下封面文件是否被手工删掉；不会重复写。
-        EnsureCover(bookId, existing.CoverChapterId ?? 0, previous, scanned);
+        EnsureCover(db, bookId, existing.CoverIsCustom, existing.CoverChapterId ?? 0, previous, scanned);
 
         return new LibraryRefreshResult
         {
@@ -199,7 +199,7 @@ public static class LibraryService
             scanned.Sum(c => c.SizeBytes), LibraryScanner.LibraryFingerprint(scanned));
         db.SyncLibraryChapters(bookId, scanned);
         db.MarkBookInLibrary(bookId);
-        EnsureCover(bookId, existing?.CoverChapterId ?? 0, previous, scanned);
+        EnsureCover(db, bookId, existing?.CoverIsCustom ?? false, existing?.CoverChapterId ?? 0, previous, scanned);
         return new LibraryAddResult
         {
             BookId = bookId,
@@ -278,7 +278,9 @@ public static class LibraryService
     }
 
     private static void EnsureCover(
+        LibraryDb db,
         long bookId,
+        bool coverIsCustom,
         long previousCoverChapterId,
         IReadOnlyList<LibraryChapterInfo> previous,
         IReadOnlyList<ScannedChapter> scanned)
@@ -289,10 +291,85 @@ public static class LibraryService
             ? previous.FirstOrDefault(c => c.Id == previousCoverChapterId)
             : null;
         string coverPath = LibraryCover.PathFor(bookId);
+        if (coverIsCustom)
+        {
+            // 用户手工选过当前页当封面：刷新章节/书库时不要用第一章覆盖它。
+            if (File.Exists(coverPath)) return;
+            db.MarkCoverCustom(bookId, false);
+        }
         bool sameChapter = oldCover is not null &&
                            string.Equals(oldCover.FilePath, first.FilePath, StringComparison.OrdinalIgnoreCase) &&
                            string.Equals(oldCover.FileFingerprint, first.FileFingerprint, StringComparison.Ordinal);
         if (sameChapter && File.Exists(coverPath)) return;
         LibraryScanner.GenerateCover(first.FilePath, coverPath);
+    }
+
+    /// <summary>从书库删除（只删数据库记录、封面、书签缩略图；源文件绝不会被触碰）。</summary>
+    public static LibraryDeleteResult DeleteFromLibrary(LibraryDb db, long bookId)
+    {
+        var result = db.DeleteLibraryBook(bookId);
+        if (!result.Deleted) return result;
+        try { File.Delete(LibraryCover.PathFor(bookId)); } catch { }
+        foreach (var thumb in result.ThumbFiles)
+        {
+            try
+            {
+                string path = BookmarkAssets.PathFor(thumb);
+                if (!string.IsNullOrEmpty(path)) File.Delete(path);
+            }
+            catch { }
+        }
+        Log.W($"书库删除 bookId={bookId}，书签缩略图清理 {result.ThumbFiles.Count} 个");
+        return result;
+    }
+
+    /// <summary>启动时清理没有数据库引用的封面/书签缩略图，并修复缺失封面上的“自定义封面”标记。</summary>
+    public static int CleanupAssetFiles(LibraryDb db)
+    {
+        int removed = 0;
+        try
+        {
+            var bookIds = db.GetAllBookIds();
+            if (Directory.Exists(LibraryCover.Directory))
+            {
+                foreach (var file in Directory.EnumerateFiles(LibraryCover.Directory, "*.jpg"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    if (!long.TryParse(name, out long id) || !bookIds.Contains(id))
+                    {
+                        try { File.Delete(file); removed++; } catch { }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) { Log.W($"清理孤立封面失败：{ex.Message}"); }
+
+        try
+        {
+            var referenced = db.GetBookmarkThumbFiles();
+            if (Directory.Exists(BookmarkAssets.Directory))
+            {
+                foreach (var file in Directory.EnumerateFiles(BookmarkAssets.Directory, "*"))
+                {
+                    if (!referenced.Contains(Path.GetFileName(file)))
+                    {
+                        try { File.Delete(file); removed++; } catch { }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) { Log.W($"清理孤立书签缩略图失败：{ex.Message}"); }
+
+        try
+        {
+            foreach (var book in db.ListLibraryBooks())
+            {
+                if (book.CoverIsCustom && !File.Exists(book.CoverPath)) db.MarkCoverCustom(book.Id, false);
+            }
+        }
+        catch (Exception ex) { Log.W($"修复自定义封面标记失败：{ex.Message}"); }
+
+        if (removed > 0) Log.W($"已清理孤立图片资源 {removed} 个");
+        return removed;
     }
 }

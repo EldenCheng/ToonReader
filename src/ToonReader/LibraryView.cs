@@ -1,8 +1,8 @@
 using System.IO;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -45,6 +45,10 @@ public sealed class LibraryView : Border
         AccentBrush.Color, AccentHoverBrush.Color, AccentPressedBrush.Color, AccentBrush.Color, Colors.White);
     private static readonly Style SecondaryButtonStyle = MakeButtonStyle(
         PanelBg.Color, PanelHover.Color, Brush(0x2A, 0x32, 0x42).Color, StrokeBrush.Color, TextBrush.Color);
+    private static readonly Style DangerButtonStyle = MakeButtonStyle(
+        Brush(0x5A, 0x23, 0x2C).Color, Brush(0x77, 0x2D, 0x39).Color, Brush(0x45, 0x1A, 0x22).Color,
+        Brush(0x8C, 0x3A, 0x45).Color, Brush(0xFF, 0xD3, 0xD7).Color);
+    private static readonly SolidColorBrush OverlayBrush = BrushA(0xE6, 0x08, 0x0A, 0x0E);
 
     private static readonly string ArchiveFilter =
         "全部漫画格式|*.cbz;*.zip;*.epub;*.rar;*.cbr;*.7z;*.cb7;*.tar;*.cbt|" +
@@ -74,6 +78,8 @@ public sealed class LibraryView : Border
 
     private StackPanel _recentHost = null!;
     private TextBlock _sectionTitle = null!;
+    private FrameworkElement _sectionBar = null!;
+    private StackPanel _sortHost = null!;
     private WrapPanel _bookGrid = null!;
     private Border _emptyPanel = null!;
     private TextBlock _emptyText = null!;
@@ -81,14 +87,26 @@ public sealed class LibraryView : Border
     private Button _emptyClearButton = null!;
 
     private Grid _detailHeaderHost = null!;
-    private ListBox _detailChapterList = null!;
     private TextBlock _detailChapterTitle = null!;
+    private WrapPanel _detailChapterGrid = null!;
+    private Grid _detailChaptersHost = null!;
+    private Grid _detailBookmarksHost = null!;
+    private Button _chapterTabButton = null!;
+    private Button _bookmarkTabButton = null!;
+    private TextBox _bookmarkSearchBox = null!;
+    private StackPanel _bookmarkSortHost = null!;
+    private StackPanel _bookmarkListHost = null!;
+    private TextBlock _bookmarkEmptyText = null!;
 
     private ViewMode _mode = ViewMode.Home;
     private List<LibraryBookInfo> _allBooks = new();
     private LibraryBookInfo? _detailBook;
     private List<LibraryChapterInfo> _detailChapters = new();
+    private List<LibraryBookmarkInfo> _detailBookmarks = new();
     private long _detailBookId;
+    private bool _detailTabBookmarks;
+    private string _sortMode = "recent";
+    private string _bookmarkSortMode = "new";
     private int _homeSeq;
     private int _detailSeq;
     private int _refreshSeq;
@@ -98,10 +116,20 @@ public sealed class LibraryView : Border
 
     /// <summary>用户请求打开一本书：chapterId 为空 = 按上次进度续读；否则跳到该章章首。</summary>
     public event Action<long, long?>? OpenBookRequested;
+    public event Action<LibraryBookmarkInfo>? OpenBookmarkRequested;
+    /// <summary>删除前触发：主窗口应先关闭当前阅读源，避免关闭前回写进度复活记录。</summary>
+    public event Action<long>? BookDeleting;
+    public event Action<long>? BookDeleted;
 
     public LibraryView(LibraryDb? db)
     {
         _db = db;
+        try
+        {
+            string? saved = db?.GetSetting("library.sort");
+            if (saved is "recent" or "added" or "title" or "author") _sortMode = saved;
+        }
+        catch { }
         Background = PageBg;
         Focusable = true;
         Visibility = Visibility.Collapsed;
@@ -160,11 +188,19 @@ public sealed class LibraryView : Border
         BeginHomeLoad(startBackgroundRefresh: true);
     }
 
-    public void ShowDetail(long bookId)
+    public void ShowDetail(long bookId) => ShowDetailCore(bookId, false);
+
+    public void ShowBookmarks(long bookId) => ShowDetailCore(bookId, true);
+
+    private void ShowDetailCore(long bookId, bool bookmarks)
     {
         if (_closed) return;
         _mode = ViewMode.Detail;
         _detailBookId = bookId;
+        _detailTabBookmarks = bookmarks;
+        _detailBook = null;
+        _detailChapters = new List<LibraryChapterInfo>();
+        _detailBookmarks = new List<LibraryBookmarkInfo>();
         _homeSeq++;
         if (_busyBlocking) SetBusy(false);
         _homeView.Visibility = Visibility.Collapsed;
@@ -181,8 +217,15 @@ public sealed class LibraryView : Border
             FontSize = 14,
             Margin = new Thickness(0, 16, 0, 16),
         });
-        _detailChapterTitle.Text = "章节";
-        _detailChapterList.ItemsSource = null;
+        _chapterTabButton.Content = "章节";
+        _bookmarkTabButton.Content = "书签";
+        _detailChapterTitle.Text = "正在读取章节…";
+        _detailChapterGrid.Children.Clear();
+        if (_bookmarkSearchBox.Text.Length > 0) _bookmarkSearchBox.Text = "";
+        _bookmarkListHost.Children.Clear();
+        _bookmarkEmptyText.Text = "正在读取书签…";
+        _bookmarkEmptyText.Visibility = Visibility.Visible;
+        ApplyDetailTab();
         LoadDetail(bookId, showLoading: false);
     }
 
@@ -410,9 +453,25 @@ public sealed class LibraryView : Border
             Foreground = TextBrush,
             FontSize = 17,
             FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(2, 0, 0, 12),
             Visibility = Visibility.Collapsed,
         };
+        _sortHost = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var sectionBar = new Grid
+        {
+            Margin = new Thickness(2, 0, 2, 12),
+            Visibility = Visibility.Collapsed,
+        };
+        sectionBar.ColumnDefinitions.Add(new ColumnDefinition());
+        sectionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        sectionBar.Children.Add(_sectionTitle);
+        Grid.SetColumn(_sortHost, 1);
+        sectionBar.Children.Add(_sortHost);
+        _sectionBar = sectionBar;
         _bookGrid = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
@@ -465,7 +524,7 @@ public sealed class LibraryView : Border
         };
 
         stack.Children.Add(_recentHost);
-        stack.Children.Add(_sectionTitle);
+        stack.Children.Add(_sectionBar);
         stack.Children.Add(_bookGrid);
         stack.Children.Add(_emptyPanel);
         return new ScrollViewer
@@ -520,9 +579,12 @@ public sealed class LibraryView : Border
         var filtered = string.IsNullOrEmpty(query)
             ? _allBooks
             : _allBooks.Where(b => Matches(b, query)).ToList();
+        filtered = SortBooks(filtered, _sortMode);
         _recentHost.Children.Clear();
         LibraryBookInfo? recent = string.IsNullOrEmpty(query)
-            ? _allBooks.FirstOrDefault(b => b.HasProgress)
+            ? _allBooks.Where(b => b.HasProgress)
+                .OrderByDescending(b => b.LastReadAt ?? DateTime.MinValue)
+                .FirstOrDefault()
             : null;
         if (recent is not null)
         {
@@ -535,6 +597,7 @@ public sealed class LibraryView : Border
         }
 
         _bookGrid.Children.Clear();
+        BuildSortBar();
         foreach (var book in filtered) _bookGrid.Children.Add(BuildBookCard(book));
         bool hasAny = _allBooks.Count > 0;
         bool noResults = hasAny && filtered.Count == 0;
@@ -545,12 +608,14 @@ public sealed class LibraryView : Border
                 ? $"全部书籍 · {_allBooks.Count} 本"
                 : $"搜索结果 · {filtered.Count} 本";
             _sectionTitle.Visibility = Visibility.Visible;
+            _sectionBar.Visibility = Visibility.Visible;
             _bookGrid.Visibility = Visibility.Visible;
             _emptyPanel.Visibility = Visibility.Collapsed;
         }
         else
         {
             _sectionTitle.Visibility = Visibility.Collapsed;
+            _sectionBar.Visibility = Visibility.Collapsed;
             _bookGrid.Visibility = Visibility.Collapsed;
             _emptyText.Text = !hasAny
                 ? "书库还是空的。\n先添加一部漫画的文件夹，或把几卷压缩包一起加进来；之后打开软件会直接从这里继续上次的位置。"
@@ -560,6 +625,74 @@ public sealed class LibraryView : Border
             _emptyPanel.Visibility = Visibility.Visible;
         }
         if (!_refreshRunning) _headerSub.Text = $"{_allBooks.Count} 本";
+    }
+
+    private void BuildSortBar()
+    {
+        _sortHost.Children.Clear();
+        _sortHost.Children.Add(new TextBlock
+        {
+            Text = "排序",
+            Foreground = MutedBrush,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        });
+        foreach (var (key, label) in new[]
+                 {
+                     ("recent", "最近阅读"), ("added", "最近添加"), ("title", "书名"), ("author", "作者"),
+                 })
+        {
+            var chip = CreateButton(label, _sortMode == key, (_, _) => SetSortMode(key));
+            chip.FontSize = 12;
+            chip.Padding = new Thickness(10, 4, 10, 4);
+            chip.Margin = new Thickness(0, 0, 6, 0);
+            chip.ToolTip = key switch
+            {
+                "recent" => "已读过的书优先，并按最近阅读时间倒序",
+                "added" => "按加入书库的时间倒序",
+                "title" => "按书名排序",
+                "author" => "按作者排序（未填作者排最后）",
+                _ => label,
+            };
+            _sortHost.Children.Add(chip);
+        }
+    }
+
+    private void SetSortMode(string mode)
+    {
+        if (_sortMode == mode) return;
+        _sortMode = mode;
+        var db = _db;
+        Task.Run(() =>
+        {
+            try { db?.SetSetting("library.sort", mode); }
+            catch (Exception ex) { Log.W($"保存书库排序失败：{ex.Message}"); }
+        });
+        RenderHome();
+    }
+
+    private static List<LibraryBookInfo> SortBooks(List<LibraryBookInfo> books, string mode)
+    {
+        IEnumerable<LibraryBookInfo> sorted = mode switch
+        {
+            "added" => books
+                .OrderByDescending(b => b.CreatedAt ?? DateTime.MinValue)
+                .ThenBy(b => b.Title, StringComparer.CurrentCultureIgnoreCase),
+            "title" => books
+                .OrderBy(b => b.Title, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(b => b.Author ?? "", StringComparer.CurrentCultureIgnoreCase),
+            "author" => books
+                .OrderBy(b => string.IsNullOrWhiteSpace(b.Author) ? 1 : 0)
+                .ThenBy(b => b.Author ?? "", StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(b => b.Title, StringComparer.CurrentCultureIgnoreCase),
+            _ => books
+                .OrderBy(b => b.HasProgress ? 0 : 1)
+                .ThenByDescending(b => b.LastReadAt ?? DateTime.MinValue)
+                .ThenByDescending(b => b.CreatedAt ?? DateTime.MinValue)
+                .ThenBy(b => b.Title, StringComparer.CurrentCultureIgnoreCase),
+        };
+        return sorted.ToList();
     }
 
     private static bool Matches(LibraryBookInfo book, string query)
@@ -579,7 +712,7 @@ public sealed class LibraryView : Border
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition());
-        var cover = CreateCover(book, 154, 208);
+        var cover = CreateCover(book, 166, 222);
         Grid.SetColumn(cover, 0);
         grid.Children.Add(cover);
 
@@ -621,41 +754,122 @@ public sealed class LibraryView : Border
             Margin = new Thickness(0, 14, 0, 0),
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
+        stack.Children.Add(new ProgressBar
+        {
+            Value = Math.Clamp(book.ProgressFraction * 100, 0, 100),
+            Maximum = 100,
+            Height = 5,
+            Foreground = AccentBrush,
+            Background = Brush(0x12, 0x16, 0x1E),
+            BorderThickness = new Thickness(0),
+            Margin = new Thickness(0, 8, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Width = 260,
+        });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 18, 0, 0) };
         var continueBtn = CreateButton("继续阅读", true, (s, e) => RequestOpen(book.Id, null));
         continueBtn.Margin = new Thickness(0, 0, 10, 0);
         buttons.Children.Add(continueBtn);
         buttons.Children.Add(CreateButton("查看详情", false, (s, e) => ShowDetail(book.Id)));
+        var folderBtn = CreateButton("打开文件夹", false, (s, e) => OpenBookFolder(book.Id));
+        folderBtn.Margin = new Thickness(10, 0, 0, 0);
+        buttons.Children.Add(folderBtn);
         stack.Children.Add(buttons);
 
         Grid.SetColumn(stack, 1);
         grid.Children.Add(stack);
         return new Border
         {
-            Background = CardBg,
+            Background = new LinearGradientBrush(
+                Color.FromRgb(0x18, 0x1D, 0x27), Color.FromRgb(0x14, 0x21, 0x32), 0),
             BorderBrush = StrokeBrush,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(18),
             Margin = new Thickness(0, 0, 0, 22),
             Child = grid,
+            ContextMenu = BuildBookContextMenu(book),
         };
     }
 
     private FrameworkElement BuildBookCard(LibraryBookInfo book)
     {
-        var stack = new StackPanel();
-        stack.Children.Add(CreateCover(book, 160, 216));
+        var stack = new StackPanel { Width = 184 };
+        var cover = CreateCover(book, 184, 246);
+        var coverGrid = new Grid { ClipToBounds = true };
+        coverGrid.Children.Add(cover);
+        string badge;
+        if (!book.HasProgress) badge = "未读";
+        else if (book.ProgressFraction >= 0.999) badge = "已读完";
+        else badge = $"{Math.Round(book.ProgressFraction * 100):F0}%";
+        coverGrid.Children.Add(new Border
+        {
+            Background = book.HasProgress
+                ? BrushA(0xF2, 0x23, 0x5B, 0xA8)
+                : BrushA(0xD8, 0x0F, 0x11, 0x16),
+            BorderBrush = book.HasProgress ? Brush(0x7D, 0xBB, 0xFF) : StrokeBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(7, 3, 7, 3),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(8),
+            Child = new TextBlock
+            {
+                Text = badge,
+                Foreground = book.HasProgress ? Brushes.White : MutedBrush,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+            },
+        });
+        if (book.HasProgress)
+        {
+            coverGrid.Children.Add(new ProgressBar
+            {
+                Value = Math.Clamp(book.ProgressFraction * 100, 0, 100),
+                Maximum = 100,
+                Height = 4,
+                Minimum = 0,
+                Foreground = AccentBrush,
+                Background = BrushA(0xB8, 0x08, 0x0A, 0x0E),
+                BorderThickness = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                IsHitTestVisible = false,
+            });
+        }
+
+        var overlay = new Grid
+        {
+            Background = OverlayBrush,
+            Opacity = 0,
+            IsHitTestVisible = false,
+        };
+        var overlayStack = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var continueBtn = CreateButton("继续阅读", true, (_, _) => RequestOpen(book.Id, null));
+        continueBtn.IsEnabled = book.ChapterCount > 0;
+        continueBtn.Margin = new Thickness(0, 0, 0, 8);
+        continueBtn.MinWidth = 126;
+        var detailBtn = CreateButton("查看详情", false, (_, _) => ShowDetail(book.Id));
+        detailBtn.MinWidth = 126;
+        overlayStack.Children.Add(continueBtn);
+        overlayStack.Children.Add(detailBtn);
+        overlay.Children.Add(overlayStack);
+        coverGrid.Children.Add(overlay);
+        stack.Children.Add(coverGrid);
         stack.Children.Add(new TextBlock
         {
             Text = book.Title,
             Foreground = TextBrush,
-            FontSize = 14,
+            FontSize = 14.5,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
             ToolTip = book.Title,
             Height = 22,
-            Margin = new Thickness(0, 8, 0, 0),
+            Margin = new Thickness(0, 10, 0, 0),
         });
         stack.Children.Add(new TextBlock
         {
@@ -677,33 +891,75 @@ public sealed class LibraryView : Border
 
         var card = new Border
         {
-            Width = 174,
-            Background = Brushes.Transparent,
-            BorderBrush = Brushes.Transparent,
+            Width = 200,
+            Background = CardBg,
+            BorderBrush = StrokeBrush,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(6),
-            Margin = new Thickness(0, 0, 14, 18),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(7),
+            Margin = new Thickness(0, 0, 18, 20),
             Cursor = Cursors.Hand,
             ToolTip = book.Title,
             Child = stack,
         };
-        card.MouseEnter += (s, e) =>
+        card.MouseEnter += (_, _) =>
         {
             card.Background = PanelHover;
-            card.BorderBrush = StrokeBrush;
+            card.BorderBrush = Brush(0x4B, 0x7C, 0xBC);
+            overlay.Opacity = 1;
+            overlay.IsHitTestVisible = true;
         };
-        card.MouseLeave += (s, e) =>
+        card.MouseLeave += (_, _) =>
         {
-            card.Background = Brushes.Transparent;
-            card.BorderBrush = Brushes.Transparent;
+            card.Background = CardBg;
+            card.BorderBrush = StrokeBrush;
+            overlay.Opacity = 0;
+            overlay.IsHitTestVisible = false;
         };
         card.MouseLeftButtonUp += (s, e) =>
         {
             e.Handled = true;
-            if (!_busyBlocking) ShowDetail(book.Id);
+            if (!_busyBlocking && !IsInsideButton(e.OriginalSource)) ShowDetail(book.Id);
         };
+        card.ContextMenu = BuildBookContextMenu(book);
         return card;
+    }
+
+    private static bool IsInsideButton(object? source)
+    {
+        var current = source as DependencyObject;
+        while (current is not null)
+        {
+            if (current is Button) return true;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+
+    private ContextMenu BuildBookContextMenu(LibraryBookInfo book)
+    {
+        var menu = new ContextMenu
+        {
+            Background = PanelBg,
+            Foreground = TextBrush,
+            BorderBrush = StrokeBrush,
+        };
+        MenuItem Item(string text, Action action)
+        {
+            var item = new MenuItem { Header = text, Foreground = TextBrush, Background = PanelBg };
+            item.Click += (_, _) =>
+            {
+                try { action(); }
+                catch (Exception ex) { ShowNotice($"操作失败：{ex.Message}", true); }
+            };
+            return item;
+        }
+        menu.Items.Add(Item("查看详情", () => ShowDetail(book.Id)));
+        menu.Items.Add(Item("继续阅读", () => RequestOpen(book.Id, null)));
+        menu.Items.Add(Item("打开所在文件夹", () => OpenBookFolder(book.Id)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(Item("从书库删除…", () => DeleteBookWithConfirm(book)));
+        return menu;
     }
 
     private FrameworkElement CreateCover(LibraryBookInfo book, double width, double height)
@@ -787,97 +1043,149 @@ public sealed class LibraryView : Border
         Grid.SetRow(_detailHeaderHost, 1);
         root.Children.Add(_detailHeaderHost);
 
-        var chapterArea = new DockPanel { LastChildFill = true };
+        var tabArea = new Grid();
+        tabArea.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        tabArea.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        _chapterTabButton = CreateButton("章节", true, (_, _) => SelectDetailTab(false));
+        _chapterTabButton.MinWidth = 92;
+        _chapterTabButton.Padding = new Thickness(14, 6, 14, 6);
+        _chapterTabButton.Margin = new Thickness(0, 0, 8, 0);
+        _bookmarkTabButton = CreateButton("书签", false, (_, _) => SelectDetailTab(true));
+        _bookmarkTabButton.MinWidth = 92;
+        _bookmarkTabButton.Padding = new Thickness(14, 6, 14, 6);
+        var tabButtons = new StackPanel { Orientation = Orientation.Horizontal };
+        tabButtons.Children.Add(_chapterTabButton);
+        tabButtons.Children.Add(_bookmarkTabButton);
+        var tabHint = new TextBlock
+        {
+            Text = "Esc 返回书库",
+            Foreground = MutedBrush,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 0, 2, 0),
+        };
+        var tabBar = new Grid();
+        tabBar.ColumnDefinitions.Add(new ColumnDefinition());
+        tabBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        tabBar.Children.Add(tabButtons);
+        Grid.SetColumn(tabHint, 1);
+        tabBar.Children.Add(tabHint);
+        var tabBarBorder = new Border
+        {
+            Child = tabBar,
+            BorderBrush = StrokeBrush,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(0, 0, 0, 9),
+            Margin = new Thickness(0, 0, 0, 12),
+        };
+        Grid.SetRow(tabBarBorder, 0);
+        tabArea.Children.Add(tabBarBorder);
+
+        var tabContent = new Grid();
+        Grid.SetRow(tabContent, 1);
+        tabArea.Children.Add(tabContent);
+
+        _detailChaptersHost = new Grid();
+        _detailChaptersHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _detailChaptersHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         _detailChapterTitle = new TextBlock
         {
             Text = "章节",
-            Foreground = TextBrush,
-            FontSize = 16,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 0, 0, 8),
+            Foreground = MutedBrush,
+            FontSize = 13,
+            Margin = new Thickness(2, 0, 0, 10),
         };
-        DockPanel.SetDock(_detailChapterTitle, Dock.Top);
-        chapterArea.Children.Add(_detailChapterTitle);
-        _detailChapterList = BuildChapterList();
-        chapterArea.Children.Add(_detailChapterList);
-        Grid.SetRow(chapterArea, 2);
-        root.Children.Add(chapterArea);
-        return root;
-    }
-
-    private ListBox BuildChapterList()
-    {
-        var title = new FrameworkElementFactory(typeof(TextBlock));
-        title.SetBinding(TextBlock.TextProperty, new Binding(nameof(LibraryChapterInfo.DisplayTitle)));
-        title.SetValue(TextBlock.ForegroundProperty, TextBrush);
-        title.SetValue(TextBlock.FontSizeProperty, 14.0);
-        title.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-        title.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-
-        var pages = new FrameworkElementFactory(typeof(TextBlock));
-        pages.SetBinding(TextBlock.TextProperty, new Binding(nameof(LibraryChapterInfo.EntryCount)) { StringFormat = "{0} 张" });
-        pages.SetValue(TextBlock.ForegroundProperty, MutedBrush);
-        pages.SetValue(TextBlock.FontSizeProperty, 12.0);
-        pages.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        pages.SetValue(DockPanel.DockProperty, Dock.Right);
-        pages.SetValue(FrameworkElement.MarginProperty, new Thickness(16, 0, 0, 0));
-
-        var inner = new FrameworkElementFactory(typeof(DockPanel));
-        inner.SetValue(FrameworkElement.MarginProperty, new Thickness(12, 9, 12, 9));
-        inner.AppendChild(pages);
-        inner.AppendChild(title);
-
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.SetValue(Border.BorderBrushProperty, StrokeBrush);
-        border.SetValue(Border.BorderThicknessProperty, new Thickness(0, 0, 0, 1));
-        border.AppendChild(inner);
-
-        var template = new DataTemplate { VisualTree = border };
-
-        var itemStyle = new Style(typeof(ListBoxItem));
-        itemStyle.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
-        itemStyle.Setters.Add(new Setter(Control.ForegroundProperty, TextBrush));
-        itemStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
-        itemStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(0)));
-        itemStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
-        itemStyle.Setters.Add(new Setter(Control.FocusVisualStyleProperty, null));
-        itemStyle.Setters.Add(new Setter(UIElement.FocusableProperty, false));
-
-        var tpl = new ControlTemplate(typeof(ListBoxItem));
-        var bd = new FrameworkElementFactory(typeof(Border));
-        bd.Name = "bd";
-        bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
-        bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
-        var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-        cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
-        cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Stretch);
-        bd.AppendChild(cp);
-        tpl.VisualTree = bd;
-        var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hover.Setters.Add(new Setter(Border.BackgroundProperty, PanelBg, "bd"));
-        tpl.Triggers.Add(hover);
-        var selected = new Trigger { Property = Selector.IsSelectedProperty, Value = true };
-        selected.Setters.Add(new Setter(Border.BackgroundProperty, PanelHover, "bd"));
-        tpl.Triggers.Add(selected);
-        itemStyle.Setters.Add(new Setter(Control.TemplateProperty, tpl));
-
-        var list = new ListBox
+        Grid.SetRow(_detailChapterTitle, 0);
+        _detailChaptersHost.Children.Add(_detailChapterTitle);
+        _detailChapterGrid = new WrapPanel
         {
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            Foreground = TextBrush,
-            ItemTemplate = template,
-            ItemContainerStyle = itemStyle,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            SelectionMode = SelectionMode.Single,
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 0, -10, 0),
         };
-        VirtualizingPanel.SetIsVirtualizing(list, true);
-        VirtualizingPanel.SetVirtualizationMode(list, VirtualizationMode.Recycling);
-        ScrollViewer.SetCanContentScroll(list, true);
-        ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
-        ScrollViewer.SetVerticalScrollBarVisibility(list, ScrollBarVisibility.Auto);
-        list.SelectionChanged += OnChapterSelected;
-        return list;
+        var chapterScroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Focusable = false,
+            Content = _detailChapterGrid,
+        };
+        Grid.SetRow(chapterScroll, 1);
+        _detailChaptersHost.Children.Add(chapterScroll);
+        tabContent.Children.Add(_detailChaptersHost);
+
+        _detailBookmarksHost = new Grid { Visibility = Visibility.Collapsed };
+        _detailBookmarksHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _detailBookmarksHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        var tools = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        tools.ColumnDefinitions.Add(new ColumnDefinition());
+        tools.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var searchPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        searchPanel.Children.Add(new TextBlock
+        {
+            Text = "搜索书签",
+            Foreground = MutedBrush,
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 8, 0),
+        });
+        _bookmarkSearchBox = new TextBox
+        {
+            Width = 290,
+            Height = 30,
+            Background = PanelBg,
+            Foreground = TextBrush,
+            CaretBrush = TextBrush,
+            BorderBrush = StrokeBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 4, 8, 4),
+            FontSize = 13,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            ToolTip = "按备注、章节名或页码筛选（实时）",
+        };
+        _bookmarkSearchBox.TextChanged += (_, _) => RenderBookmarks();
+        searchPanel.Children.Add(_bookmarkSearchBox);
+        tools.Children.Add(searchPanel);
+        _bookmarkSortHost = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        Grid.SetColumn(_bookmarkSortHost, 1);
+        tools.Children.Add(_bookmarkSortHost);
+        Grid.SetRow(tools, 0);
+        _detailBookmarksHost.Children.Add(tools);
+
+        _bookmarkListHost = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
+        var bookmarkScroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Focusable = false,
+            Content = _bookmarkListHost,
+        };
+        Grid.SetRow(bookmarkScroll, 1);
+        _detailBookmarksHost.Children.Add(bookmarkScroll);
+        _bookmarkEmptyText = new TextBlock
+        {
+            Foreground = MutedBrush,
+            FontSize = 14,
+            TextAlignment = TextAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 520,
+            Margin = new Thickness(0, 24, 0, 0),
+        };
+        Grid.SetRow(_bookmarkEmptyText, 1);
+        _detailBookmarksHost.Children.Add(_bookmarkEmptyText);
+        tabContent.Children.Add(_detailBookmarksHost);
+
+        Grid.SetRow(tabArea, 2);
+        root.Children.Add(tabArea);
+        return root;
     }
 
     private void RenderDetail()
@@ -886,11 +1194,12 @@ public sealed class LibraryView : Border
         if (book is null) return;
         _detailHeaderHost.Children.Clear();
         _detailHeaderHost.ColumnDefinitions.Clear();
-        _detailHeaderHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        _detailHeaderHost.ColumnDefinitions.Add(new ColumnDefinition());
-        var cover = CreateCover(book, 172, 238);
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition());
+        var cover = CreateCover(book, 178, 248);
         Grid.SetColumn(cover, 0);
-        _detailHeaderHost.Children.Add(cover);
+        headerGrid.Children.Add(cover);
 
         var stack = new StackPanel { Margin = new Thickness(24, 0, 0, 0) };
         stack.Children.Add(new TextBlock
@@ -902,6 +1211,7 @@ public sealed class LibraryView : Border
             TextWrapping = TextWrapping.Wrap,
             MaxHeight = 80,
             TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = book.Title,
         });
         if (!string.IsNullOrWhiteSpace(book.Author))
         {
@@ -949,12 +1259,24 @@ public sealed class LibraryView : Border
         }
         stack.Children.Add(new TextBlock
         {
-            Text = book.ProgressText + $" · 共 {_detailChapters.Count} 章",
+            Text = $"{book.ProgressText} · 共 {_detailChapters.Count} 章 · {book.TotalPages} 页",
             Foreground = book.HasProgress ? AccentSoftBrush : MutedBrush,
             FontSize = 14,
             Margin = new Thickness(0, 12, 0, 0),
         });
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 16, 0, 0) };
+        stack.Children.Add(new ProgressBar
+        {
+            Value = Math.Clamp(book.ProgressFraction * 100, 0, 100),
+            Maximum = 100,
+            Height = 5,
+            Width = 320,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Foreground = AccentBrush,
+            Background = PanelBg,
+            BorderThickness = new Thickness(0),
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 16, 0, 0) };
         bool hasChapters = _detailChapters.Count > 0;
         var continueBtn = CreateButton(book.HasProgress ? "继续阅读" : "开始阅读", true, (s, e) => RequestOpen(book.Id, null));
         continueBtn.IsEnabled = hasChapters;
@@ -966,26 +1288,375 @@ public sealed class LibraryView : Border
             if (first is not null) RequestOpen(book.Id, first.Id);
         });
         firstBtn.IsEnabled = hasChapters;
+        firstBtn.Margin = new Thickness(0, 0, 10, 0);
         if (_detailChapters.Count > 1) buttons.Children.Add(firstBtn);
+        var folderBtn = CreateButton("打开所在文件夹", false, (s, e) => OpenBookFolder(book.Id));
+        folderBtn.Margin = new Thickness(0, 0, 10, 0);
+        buttons.Children.Add(folderBtn);
+        var deleteBtn = new Button
+        {
+            Content = "从书库删除…",
+            Style = DangerButtonStyle,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        deleteBtn.Click += (_, _) => DeleteBookWithConfirm(book);
+        buttons.Children.Add(deleteBtn);
         stack.Children.Add(buttons);
 
         Grid.SetColumn(stack, 1);
-        _detailHeaderHost.Children.Add(stack);
+        headerGrid.Children.Add(stack);
+        _detailHeaderHost.Children.Add(new Border
+        {
+            Background = CardBg,
+            BorderBrush = StrokeBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(18),
+            Child = headerGrid,
+        });
 
-        _detailChapterTitle.Text = hasChapters ? $"章节（{_detailChapters.Count}）" : "章节（没有可读的章节）";
-        _detailChapterList.ItemsSource = null;
-        _detailChapterList.SelectedItem = null;
-        _detailChapterList.ItemsSource = _detailChapters;
-        _detailChapterList.SelectedItem = null;
+        _detailChapterTitle.Text = hasChapters
+            ? $"共 {_detailChapters.Count} 章 · 点击章节开始阅读"
+            : "没有可读的章节";
+        RenderChapters();
+        RenderBookmarks();
+        UpdateDetailCounts();
+        ApplyDetailTab();
     }
 
-    private void OnChapterSelected(object sender, SelectionChangedEventArgs e)
+    private void RenderChapters()
     {
-        if (_mode != ViewMode.Detail || _detailBook is null || _busyBlocking) return;
-        if (e.AddedItems.Count == 0) return;
-        if (e.AddedItems[0] is not LibraryChapterInfo chapter) return;
-        _detailChapterList.SelectedItem = null;
-        RequestOpen(_detailBook.Id, chapter.Id);
+        _detailChapterGrid.Children.Clear();
+        var book = _detailBook;
+        if (book is null) return;
+        foreach (var chapter in _detailChapters)
+        {
+            bool current = book.HasProgress && book.CurrentChapterId == chapter.Id;
+            string text = $"{(current ? "▶ " : "")}{chapter.DisplayTitle} ({chapter.EntryCount}页)";
+            var button = CreateButton(text, current, (_, _) => RequestOpen(book.Id, chapter.Id));
+            button.Width = 270;
+            button.Height = 44;
+            button.Padding = new Thickness(14, 7, 14, 7);
+            button.Margin = new Thickness(0, 0, 10, 10);
+            button.HorizontalAlignment = HorizontalAlignment.Left;
+            button.Content = new TextBlock
+            {
+                Text = text,
+                Width = 236,
+                TextAlignment = TextAlignment.Left,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            button.ToolTip = text;
+            _detailChapterGrid.Children.Add(button);
+        }
+    }
+
+    private void RenderBookmarks()
+    {
+        BuildBookmarkSortBar();
+        _bookmarkListHost.Children.Clear();
+        if (_detailBook is null)
+        {
+            _bookmarkEmptyText.Text = "正在读取书签…";
+            _bookmarkEmptyText.Visibility = Visibility.Visible;
+            return;
+        }
+        string query = _bookmarkSearchBox.Text.Trim();
+        IEnumerable<LibraryBookmarkInfo> filtered = string.IsNullOrEmpty(query)
+            ? _detailBookmarks
+            : _detailBookmarks.Where(b => MatchesBookmark(b, query));
+        filtered = _bookmarkSortMode switch
+        {
+            "old" => filtered.OrderBy(b => b.CreatedAt).ThenBy(b => b.Id),
+            "order" => filtered.OrderBy(b => b.GlobalPageIndex).ThenBy(b => b.CreatedAt).ThenBy(b => b.Id),
+            _ => filtered.OrderByDescending(b => b.CreatedAt).ThenByDescending(b => b.Id),
+        };
+        var list = filtered.ToList();
+        if (list.Count == 0)
+        {
+            _bookmarkEmptyText.Text = _detailBookmarks.Count == 0
+                ? "还没有书签。\n阅读时按 Ctrl+B 可以为当前页添加书签与备注。"
+                : $"没有找到匹配“{query}”的书签。";
+            _bookmarkEmptyText.Visibility = Visibility.Visible;
+            return;
+        }
+        _bookmarkEmptyText.Visibility = Visibility.Collapsed;
+        foreach (var bookmark in list) _bookmarkListHost.Children.Add(BuildBookmarkCard(bookmark));
+    }
+
+    private void BuildBookmarkSortBar()
+    {
+        _bookmarkSortHost.Children.Clear();
+        _bookmarkSortHost.Children.Add(new TextBlock
+        {
+            Text = "排序",
+            Foreground = MutedBrush,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        });
+        foreach (var (key, label) in new[]
+                 {
+                     ("new", "最新"), ("old", "最早"), ("order", "阅读顺序"),
+                 })
+        {
+            var chip = CreateButton(label, _bookmarkSortMode == key, (_, _) => SetBookmarkSortMode(key));
+            chip.FontSize = 12;
+            chip.Padding = new Thickness(10, 4, 10, 4);
+            chip.Margin = new Thickness(0, 0, 6, 0);
+            _bookmarkSortHost.Children.Add(chip);
+        }
+    }
+
+    private void SetBookmarkSortMode(string mode)
+    {
+        if (_bookmarkSortMode == mode) return;
+        _bookmarkSortMode = mode;
+        RenderBookmarks();
+    }
+
+    private static bool MatchesBookmark(LibraryBookmarkInfo bookmark, string query)
+    {
+        if (!string.IsNullOrWhiteSpace(bookmark.Note) &&
+            bookmark.Note.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+        if (bookmark.DisplayTitle.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+        if (bookmark.ChapterText.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+        if (bookmark.PageText.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+        if ((bookmark.PageInChapter + 1).ToString().Contains(query, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    private FrameworkElement BuildBookmarkCard(LibraryBookmarkInfo bookmark)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        var thumbHost = new Border
+        {
+            Width = 94,
+            Height = 132,
+            Background = PanelHover,
+            CornerRadius = new CornerRadius(6),
+            ClipToBounds = true,
+            VerticalAlignment = VerticalAlignment.Top,
+        };
+        BitmapSource? bitmap = LoadCoverBitmap(bookmark.ThumbPath);
+        if (bitmap is null)
+        {
+            thumbHost.Child = new TextBlock
+            {
+                Text = "无缩略图",
+                Foreground = MutedBrush,
+                FontSize = 11,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+        }
+        else
+        {
+            thumbHost.Child = new Image
+            {
+                Source = bitmap,
+                Stretch = Stretch.UniformToFill,
+                SnapsToDevicePixels = true,
+            };
+        }
+        Grid.SetColumn(thumbHost, 0);
+        grid.Children.Add(thumbHost);
+
+        var info = new StackPanel { Margin = new Thickness(16, 2, 0, 0) };
+        info.Children.Add(new TextBlock
+        {
+            Text = bookmark.DisplayTitle,
+            Foreground = TextBrush,
+            FontSize = 16,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = bookmark.DisplayTitle,
+        });
+        info.Children.Add(new TextBlock
+        {
+            Text = bookmark.PageText + $" · 全局第 {bookmark.GlobalPageIndex + 1} 页",
+            Foreground = AccentSoftBrush,
+            FontSize = 13,
+            Margin = new Thickness(0, 4, 0, 0),
+        });
+        if (!string.IsNullOrWhiteSpace(bookmark.Note))
+        {
+            info.Children.Add(new Border
+            {
+                Background = PanelBg,
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 8, 0, 0),
+                Child = new TextBlock
+                {
+                    Text = bookmark.Note,
+                    Foreground = TextBrush,
+                    FontSize = 13,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxHeight = 96,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    ToolTip = bookmark.Note,
+                },
+            });
+        }
+        info.Children.Add(new TextBlock
+        {
+            Text = $"添加于 {bookmark.CreatedAt.ToLocalTime():yyyy-MM-dd HH:mm}",
+            Foreground = MutedBrush,
+            FontSize = 11,
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+        var jump = CreateButton("跳转到这一页", true, (_, _) => OpenBookmark(bookmark));
+        jump.Padding = new Thickness(12, 5, 12, 5);
+        jump.Margin = new Thickness(0, 0, 8, 0);
+        actions.Children.Add(jump);
+        var edit = CreateButton("编辑备注", false, (_, _) => EditBookmarkNote(bookmark));
+        edit.Padding = new Thickness(12, 5, 12, 5);
+        edit.Margin = new Thickness(0, 0, 8, 0);
+        actions.Children.Add(edit);
+        var delete = new Button
+        {
+            Content = "删除",
+            Style = DangerButtonStyle,
+            Padding = new Thickness(12, 5, 12, 5),
+        };
+        delete.Click += (_, _) => DeleteBookmarkWithConfirm(bookmark);
+        actions.Children.Add(delete);
+        info.Children.Add(actions);
+        Grid.SetColumn(info, 1);
+        grid.Children.Add(info);
+
+        return new Border
+        {
+            Background = CardBg,
+            BorderBrush = StrokeBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14),
+            Margin = new Thickness(0, 0, 0, 10),
+            Child = grid,
+        };
+    }
+
+    private void SelectDetailTab(bool bookmarks)
+    {
+        _detailTabBookmarks = bookmarks;
+        ApplyDetailTab();
+    }
+
+    private void ApplyDetailTab()
+    {
+        if (_detailChaptersHost is null || _detailBookmarksHost is null) return;
+        _detailChaptersHost.Visibility = _detailTabBookmarks ? Visibility.Collapsed : Visibility.Visible;
+        _detailBookmarksHost.Visibility = _detailTabBookmarks ? Visibility.Visible : Visibility.Collapsed;
+        _chapterTabButton.Style = _detailTabBookmarks ? SecondaryButtonStyle : PrimaryButtonStyle;
+        _bookmarkTabButton.Style = _detailTabBookmarks ? PrimaryButtonStyle : SecondaryButtonStyle;
+    }
+
+    private void UpdateDetailCounts()
+    {
+        if (_chapterTabButton is null || _bookmarkTabButton is null) return;
+        _chapterTabButton.Content = $"章节 ({_detailChapters.Count})";
+        _bookmarkTabButton.Content = $"书签 ({_detailBookmarks.Count})";
+    }
+
+    private void OpenBookmark(LibraryBookmarkInfo bookmark)
+    {
+        if (_busyBlocking) return;
+        OpenBookmarkRequested?.Invoke(bookmark);
+    }
+
+    private void EditBookmarkNote(LibraryBookmarkInfo bookmark)
+    {
+        if (_busyBlocking) return;
+        string? note = TextPromptDialog.Show(Window.GetWindow(this), "编辑书签备注",
+            $"修改 {bookmark.DisplayTitle} · {bookmark.PageText} 的备注。", bookmark.Note ?? "", true, "保存备注");
+        if (note is null) return;
+        var db = _db;
+        if (db is null) { ShowNotice("书库数据库不可用。", true); return; }
+        long bookmarkId = bookmark.Id;
+        string? newNote = string.IsNullOrWhiteSpace(note) ? null : note.Trim();
+        Task.Run(() =>
+        {
+            bool ok;
+            string? error = null;
+            try { ok = db.UpdateBookmarkNote(bookmarkId, newNote); }
+            catch (Exception ex) { ok = false; error = ex.Message; }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_closed) return;
+                if (!ok)
+                {
+                    ShowNotice($"保存书签备注失败：{error ?? "书签可能已被删除"}", true);
+                    return;
+                }
+                int index = _detailBookmarks.FindIndex(b => b.Id == bookmarkId);
+                if (index >= 0)
+                    _detailBookmarks[index] = CopyBookmarkWithNote(_detailBookmarks[index], newNote);
+                RenderBookmarks();
+                ShowNotice("已保存书签备注。", false);
+            }));
+        });
+    }
+
+    private static LibraryBookmarkInfo CopyBookmarkWithNote(LibraryBookmarkInfo source, string? note) => new()
+    {
+        Id = source.Id,
+        BookId = source.BookId,
+        ChapterId = source.ChapterId,
+        ChapterLabel = source.ChapterLabel,
+        ChapterTitle = source.ChapterTitle,
+        PageInChapter = source.PageInChapter,
+        GlobalPageIndex = source.GlobalPageIndex,
+        ChapterPageCount = source.ChapterPageCount,
+        Note = note,
+        ThumbFile = source.ThumbFile,
+        CreatedAt = source.CreatedAt,
+        UpdatedAt = source.UpdatedAt,
+    };
+
+    private void DeleteBookmarkWithConfirm(LibraryBookmarkInfo bookmark)
+    {
+        if (_busyBlocking) return;
+        var owner = Window.GetWindow(this);
+        var answer = MessageBox.Show(owner,
+            $"删除这个书签？\n\n{bookmark.DisplayTitle} · {bookmark.PageText}\n备注：{(string.IsNullOrWhiteSpace(bookmark.Note) ? "（无）" : bookmark.Note)}",
+            "删除书签", MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (answer != MessageBoxResult.Yes) return;
+        var db = _db;
+        if (db is null) { ShowNotice("书库数据库不可用。", true); return; }
+        long bookmarkId = bookmark.Id;
+        string thumbFile = bookmark.ThumbFile ?? "";
+        Task.Run(() =>
+        {
+            string? error = null;
+            try
+            {
+                db.DeleteBookmark(bookmarkId);
+                if (!string.IsNullOrWhiteSpace(thumbFile))
+                {
+                    try { File.Delete(BookmarkAssets.PathFor(thumbFile)); } catch { }
+                }
+            }
+            catch (Exception ex) { error = ex.Message; }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_closed) return;
+                if (error is not null)
+                {
+                    ShowNotice($"删除书签失败：{error}", true);
+                    return;
+                }
+                _detailBookmarks.RemoveAll(b => b.Id == bookmarkId);
+                RenderBookmarks();
+                UpdateDetailCounts();
+                ShowNotice("已删除书签。", false);
+            }));
+        });
     }
 
     private void LoadDetail(long bookId, bool showLoading)
@@ -999,20 +1670,30 @@ public sealed class LibraryView : Border
         }
         if (showLoading)
         {
-            _detailChapterTitle.Text = "章节";
-            _detailChapterList.ItemsSource = null;
+            _detailChapterTitle.Text = "正在读取章节…";
+            _detailChapterGrid.Children.Clear();
+            _bookmarkListHost.Children.Clear();
+            _bookmarkEmptyText.Text = "正在读取书签…";
+            _bookmarkEmptyText.Visibility = Visibility.Visible;
         }
         Task.Run(() =>
         {
             LibraryBookInfo? book = null;
             var chapters = new List<LibraryChapterInfo>();
+            var bookmarks = new List<LibraryBookmarkInfo>();
             string? error = null;
+            string? bookmarkError = null;
             int total = 0;
             try
             {
                 total = db.ListLibraryBooks().Count;
                 book = db.GetLibraryBook(bookId);
-                if (book is not null) chapters = db.GetLibraryChapters(bookId);
+                if (book is not null)
+                {
+                    chapters = db.GetLibraryChapters(bookId);
+                    try { bookmarks = db.GetBookmarks(bookId); }
+                    catch (Exception ex) { bookmarkError = ex.Message; }
+                }
             }
             catch (Exception ex) { error = ex.Message; }
             Dispatcher.BeginInvoke(new Action(() =>
@@ -1030,13 +1711,113 @@ public sealed class LibraryView : Border
                 }
                 _detailBook = book;
                 _detailChapters = chapters;
+                _detailBookmarks = bookmarks;
                 if (!_refreshRunning) _headerSub.Text = $"{total} 本";
                 RenderDetail();
+                if (bookmarkError is not null) ShowNotice($"读取书签失败：{bookmarkError}", true);
             }));
         });
     }
 
     // ================= 后台操作 =================
+
+    private void OpenBookFolder(long bookId)
+    {
+        if (_busyBlocking) return;
+        var db = _db;
+        string? knownRoot = _allBooks.FirstOrDefault(b => b.Id == bookId)?.RootPath
+                            ?? (_detailBookId == bookId ? _detailBook?.RootPath : null);
+        Task.Run(() =>
+        {
+            string? folder = null;
+            if (!string.IsNullOrWhiteSpace(knownRoot) && Directory.Exists(knownRoot)) folder = knownRoot;
+            if (folder is null && db is not null)
+            {
+                try
+                {
+                    foreach (var chapter in db.GetLibraryChapters(bookId))
+                    {
+                        if (Directory.Exists(chapter.FilePath)) { folder = chapter.FilePath; break; }
+                        string? dir = Path.GetDirectoryName(chapter.FilePath);
+                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir)) { folder = dir; break; }
+                    }
+                }
+                catch { }
+            }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_closed) return;
+                if (folder is null)
+                {
+                    ShowNotice("找不到原始文件夹，源文件可能已被移动或删除。", true);
+                    return;
+                }
+                try
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe")
+                    {
+                        UseShellExecute = true,
+                        ArgumentList = { folder },
+                    });
+                    ShowNotice("已打开原始文件夹。", false);
+                }
+                catch (Exception ex) { ShowNotice($"打开文件夹失败：{ex.Message}", true); }
+            }));
+        });
+    }
+
+    private void DeleteBookWithConfirm(LibraryBookInfo book)
+    {
+        if (_busyBlocking) return;
+        if (_refreshRunning)
+        {
+            ShowNotice("后台正在校验章节目录，请完成后再删除。", false);
+            return;
+        }
+        var owner = Window.GetWindow(this);
+        var answer = MessageBox.Show(owner,
+            $"从书库删除《{book.Title}》？\n\n只会删除书库记录、封面、书签和自动分格缓存，不会删除硬盘上的原始漫画文件。",
+            "从书库删除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return;
+        var db = _db;
+        if (db is null) { ShowNotice("书库数据库不可用。", true); return; }
+        long bookId = book.Id;
+        string title = book.Title;
+        SetBusy(true, "正在从书库删除…");
+        BookDeleting?.Invoke(bookId);
+        Task.Run(() =>
+        {
+            bool ok;
+            string? error = null;
+            try
+            {
+                var result = LibraryService.DeleteFromLibrary(db, bookId);
+                ok = result.Deleted;
+                if (!ok) error = "这本书已不在书库中。";
+            }
+            catch (Exception ex) { ok = false; error = ex.Message; }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_closed) return;
+                SetBusy(false);
+                if (!ok)
+                {
+                    ShowNotice($"删除失败：{error}", true);
+                    return;
+                }
+                _coverCache.Clear();
+                _allBooks.RemoveAll(b => b.Id == bookId);
+                if (_mode == ViewMode.Detail && _detailBookId == bookId)
+                {
+                    ShowHome();
+                    RenderHome();
+                }
+                else RenderHome();
+                BookDeleted?.Invoke(bookId);
+                ShowNotice($"已从书库删除《{title}》。原始漫画文件未被改动。", false);
+            }));
+        });
+    }
 
     private void StartBackgroundRefresh(List<LibraryBookInfo> books, bool manual)
     {

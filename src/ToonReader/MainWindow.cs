@@ -57,11 +57,46 @@ public sealed class MainWindow : Window
     private Border? _panelCard;
     private TextBlock? _panelCardTitle;
     private TextBlock? _panelCardDetail;
+    private Border? _longHintTop;
+    private Border? _longHintBottom;
+    private TextBlock? _longHintBottomText;
     private ProgressBar? _panelProgress;
     private StackPanel? _panelCardButtons;
     private Button? _panelAutoButton;
     private Button? _panelRestoreButton;
     private Button? _settingsClearPanelButton;
+    private MenuItem? _closeCurrentMenuItem;
+    private MenuItem? _setCoverMenuItem;
+    private MenuItem? _addBookmarkMenuItem;
+    private MenuItem? _manageBookmarksMenuItem;
+    private Border? _emptyState;
+    private Border? _toast;
+    private TextBlock? _toastText;
+    private System.Windows.Threading.DispatcherTimer? _toastTimer;
+
+    // 书库当前打开的源：用于“设为封面”“添加书签”和书签精确跳页
+    private long _currentLibraryBookId;
+    private List<ReadingChapterInfo>? _readingChapters;
+
+    private sealed record ReadingChapterInfo(long Id, string Label, string Title, string FilePath,
+        int StartPage, int PageCount);
+
+    private sealed record PanelChapterRange(int StartPage, int PageCount, string Label);
+
+    private sealed class PanelProgressInfo
+    {
+        public int CompletedChapters;
+        public int TotalChapters;
+        public int CumulativePanels;
+        public int PagesDone;
+        public int PagesTotal;
+        public int CurrentChapter;
+        public int CurrentChapterPagesDone;
+        public int CurrentChapterPagesTotal;
+        public string CurrentChapterLabel = "";
+    }
+
+    private static readonly Color AccentColor = Color.FromRgb(0x4E, 0x8F, 0xD4);
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct WinPoint { public int X, Y; }
@@ -143,6 +178,9 @@ public sealed class MainWindow : Window
         BuildBottomBar();
         BuildZoomPopup();
         BuildPanelCard();
+        BuildLongPanelHints();
+        BuildToast();
+        BuildEmptyState();
 
         DockPanel.SetDock(_menu, Dock.Top);
         _root.Children.Add(_menu);
@@ -153,6 +191,13 @@ public sealed class MainWindow : Window
         _db = LibraryDb.Open();
         _libraryView = new LibraryView(_db);
         _libraryView.OpenBookRequested += (bookId, chapterId) => OpenLibraryBook(bookId, chapterId);
+        _libraryView.OpenBookmarkRequested += bookmark =>
+            OpenLibraryBook(bookmark.BookId, bookmark.ChapterId, bookmark.PageInChapter, bookmark.GlobalPageIndex);
+        _libraryView.BookDeleting += bookId =>
+        {
+            if (_currentLibraryBookId == bookId) CloseCurrentManga(showToast: false);
+        };
+        _libraryView.BookDeleted += _ => UpdateSourceDependentMenus();
         Panel.SetZIndex(_libraryView, 10);
         _stage.Children.Add(_libraryView);
         _canvas.AutoScrollScreensPerSec = opts.AutoScrollScreensPerSec;
@@ -160,6 +205,9 @@ public sealed class MainWindow : Window
         _canvas.DumpAtSec = opts.DumpAtSec;
         _canvas.DumpPath = opts.DumpPath;
         _canvas.ProbeMagenta = opts.ProbeMagenta;
+        UpdateSourceDependentMenus();
+        if (_db is not null)
+            Task.Run(() => { try { LibraryService.CleanupAssetFiles(_db); } catch { } });
 
         SourceInitialized += (s, e) =>
         {
@@ -248,7 +296,7 @@ public sealed class MainWindow : Window
             }));
         };
 
-        if (opts.UiSnapshotSec >= 0 && opts.UiSnapshotPath is { Length: > 0 } snapPath)
+            if (opts.UiSnapshotSec >= 0 && opts.UiSnapshotPath is { Length: > 0 } snapPath)
             ScheduleUiSnapshot(snapPath, opts.UiSnapshotSec, opts.UiState);
     }
 
@@ -334,7 +382,18 @@ public sealed class MainWindow : Window
         file.Items.Add(Mi("打开文件…", "Ctrl+O", OpenDialog));
         file.Items.Add(Mi("打开文件夹／整部漫画…", "Ctrl+D", OpenFolderDialog));
         file.Items.Add(new Separator());
+        _closeCurrentMenuItem = Mi("关闭当前漫画", "Ctrl+W", () => CloseCurrentManga());
+        file.Items.Add(_closeCurrentMenuItem);
+        _setCoverMenuItem = Mi("把当前页设为书库封面…", null, SetCurrentPageAsCover);
+        file.Items.Add(_setCoverMenuItem);
+        file.Items.Add(new Separator());
         file.Items.Add(Mi("退出", "Alt+F4", Close));
+
+        var bookmarks = new MenuItem { Header = "书签(_B)" };
+        _addBookmarkMenuItem = Mi("添加当前页书签…", "Ctrl+B", AddBookmarkAtCurrentPage);
+        bookmarks.Items.Add(_addBookmarkMenuItem);
+        _manageBookmarksMenuItem = Mi("在书库中查看书签", null, OpenCurrentBookBookmarks);
+        bookmarks.Items.Add(_manageBookmarksMenuItem);
 
         var view = new MenuItem { Header = "视图(_V)" };
         view.Items.Add(Mi("条漫连续", "Ctrl+1", () => { _canvas.SetReadMode(0); SyncModeChecks(); }));
@@ -373,6 +432,7 @@ public sealed class MainWindow : Window
         help.Items.Add(Mi("关于", null!, ShowAbout));
 
         _menu.Items.Add(file);
+        _menu.Items.Add(bookmarks);
         _menu.Items.Add(view);
         _menu.Items.Add(zoom);
         _menu.Items.Add(settings);
@@ -629,6 +689,167 @@ public sealed class MainWindow : Window
         ApplyDarkChrome(stack);
     }
 
+    /// <summary>超长格专属的上下方向提示：只在当前格确实放大且纵向有剩余内容时浮出。
+    /// 它们只读、不参与命中测试，不会挡住滚轮/拖拽；普通格和书库/设置层下隐藏。</summary>
+    private void BuildLongPanelHints()
+    {
+        _longHintTop = MakeLongPanelHint(new TextBlock
+        {
+            Text = "↑  上方还有内容",
+            Foreground = Brushes.WhiteSmoke,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+        }, VerticalAlignment.Top, new Thickness(0, 18, 0, 0));
+        _longHintBottomText = new TextBlock
+        {
+            Text = "下方还有内容  ↓",
+            Foreground = Brushes.WhiteSmoke,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+        };
+        _longHintBottom = MakeLongPanelHint(_longHintBottomText, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 66));
+    }
+
+    private Border MakeLongPanelHint(TextBlock text, VerticalAlignment vertical, Thickness margin)
+    {
+        var hint = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x14, 0x16, 0x1C)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0xD8, 0x4E, 0x8F, 0xD4)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(15),
+            Padding = new Thickness(16, 7, 16, 7),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = vertical,
+            Margin = margin,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+            Child = text,
+        };
+        Panel.SetZIndex(hint, 2);   // 在阅读区/底栏之上，书库(10)、设置(50)、Toast(45) 之下
+        _stage.Children.Add(hint);
+        return hint;
+    }
+
+    private void BuildToast()
+    {
+        _toastText = new TextBlock
+        {
+            Foreground = Brushes.White,
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+        };
+        _toast = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xF4, 0x17, 0x23, 0x34)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0xFF, 0x4E, 0x8F, 0xD4)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(16, 9, 16, 9),
+            MaxWidth = 680,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 82),
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+            Child = _toastText,
+        };
+        Panel.SetZIndex(_toast, 45);
+        _stage.Children.Add(_toast);
+        _toastTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2.7) };
+        _toastTimer.Tick += (s, e) =>
+        {
+            _toastTimer.Stop();
+            if (_toast is not null) _toast.Visibility = Visibility.Collapsed;
+        };
+    }
+
+    private void ShowToast(string message, bool error = false)
+    {
+        if (_toast is null || _toastText is null) return;
+        _toastText.Text = message;
+        _toast.Background = new SolidColorBrush(error
+            ? Color.FromArgb(0xF4, 0x3A, 0x1C, 0x22)
+            : Color.FromArgb(0xF4, 0x17, 0x23, 0x34));
+        _toast.BorderBrush = new SolidColorBrush(error
+            ? Color.FromRgb(0xD9, 0x63, 0x6D)
+            : AccentColor);
+        _toast.Visibility = Visibility.Visible;
+        _toastTimer?.Stop();
+        _toastTimer?.Start();
+    }
+
+    private void BuildEmptyState()
+    {
+        var stack = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 560,
+        };
+        stack.Children.Add(new Border
+        {
+            Width = 54,
+            Height = 4,
+            CornerRadius = new CornerRadius(2),
+            Background = new SolidColorBrush(AccentColor),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 22),
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "没有打开的漫画",
+            Foreground = Brushes.White,
+            FontSize = 26,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "从书库继续上次进度，或直接打开文件夹/压缩包。\n关闭当前漫画后，解码内存与分格资源会被释放。",
+            Foreground = new SolidColorBrush(Color.FromRgb(0x9B, 0xA6, 0xB8)),
+            FontSize = 14,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            LineHeight = 22,
+            Margin = new Thickness(0, 12, 0, 0),
+        });
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 26, 0, 0),
+        };
+        var library = new Button
+        {
+            Content = "打开书库",
+            Style = DarkButtonStyle(),
+            Padding = new Thickness(18, 8, 18, 8),
+            Margin = new Thickness(0, 0, 10, 0),
+        };
+        library.Click += (_, _) => ShowLibrary();
+        var file = new Button
+        {
+            Content = "打开文件…",
+            Style = DarkButtonStyle(),
+            Padding = new Thickness(18, 8, 18, 8),
+        };
+        file.Click += (_, _) => OpenDialog();
+        buttons.Children.Add(library);
+        buttons.Children.Add(file);
+        stack.Children.Add(buttons);
+
+        _emptyState = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x0A, 0x0C, 0x11)),
+            Child = stack,
+            Visibility = Visibility.Visible,
+        };
+        Panel.SetZIndex(_emptyState, 1);
+        _stage.Children.Add(_emptyState);
+    }
+
     private Button PanelCardButton(string text, Action act)
     {
         var b = new Button
@@ -642,20 +863,45 @@ public sealed class MainWindow : Window
         return b;
     }
 
-    private void ShowPanelProgress(int done, int total)
+    private void ShowPanelProgress(PanelProgressInfo info)
     {
         if (_panelCard is null) return;
         _panelCard.Visibility = Visibility.Visible;
         _panelCardButtons!.Children.Clear();
-        _panelCardButtons.Visibility = Visibility.Collapsed;
-        _panelCardTitle!.Text = "自动分格 · 正在分析";
+        _panelCardButtons.Visibility = Visibility.Visible;
+        _panelCardButtons.Children.Add(PanelCardButton("取消分析", () => CancelPanelAnalysis()));
         _panelProgress!.Visibility = Visibility.Visible;
-        _panelProgress.IsIndeterminate = total <= 0;
-        _panelProgress.Maximum = Math.Max(1, total);
-        _panelProgress.Value = Math.Clamp(done, 0, Math.Max(1, total));
-        _panelCardDetail!.Text = total <= 0
-            ? "正在读取当前打开内容的页面…\n分析在后台进行，可继续阅读；切换文件会取消本次分析。"
-            : $"已分析 {done} / {total} 张…\n分析在后台进行，可继续阅读；切换文件会取消本次分析。";
+        if (info.TotalChapters <= 0)
+        {
+            _panelCardTitle!.Text = "自动分格 · 正在分析";
+            _panelProgress.IsIndeterminate = true;
+            _panelProgress.Maximum = 1;
+            _panelProgress.Value = 0;
+            _panelCardDetail!.Text =
+                "正在读取当前打开内容的页面…\n已完成章节可立即阅读，其余在后台继续；切换文件会取消本次分析。";
+            return;
+        }
+        _panelCardTitle!.Text = $"自动分格 · 已完成 {info.CompletedChapters}/{info.TotalChapters} 章";
+        _panelProgress.IsIndeterminate = false;
+        _panelProgress.Maximum = info.TotalChapters;
+        double value = info.CompletedChapters;
+        if (info.CurrentChapter > 0 && info.CompletedChapters < info.TotalChapters &&
+            info.CurrentChapterPagesTotal > 0)
+            value += Math.Clamp(info.CurrentChapterPagesDone / (double)info.CurrentChapterPagesTotal, 0, 1);
+        _panelProgress.Value = Math.Clamp(value, 0, info.TotalChapters);
+        string current;
+        if (info.CompletedChapters >= info.TotalChapters)
+            current = "全部分章分析完成。";
+        else if (info.CurrentChapter > 0)
+        {
+            string label = string.IsNullOrWhiteSpace(info.CurrentChapterLabel)
+                ? "" : $"（{info.CurrentChapterLabel}）";
+            current = $"正在分析第 {info.CurrentChapter}/{info.TotalChapters} 章{label}：{info.CurrentChapterPagesDone}/{info.CurrentChapterPagesTotal} 页";
+        }
+        else current = "准备分析…";
+        _panelCardDetail!.Text =
+            $"累计 {info.CumulativePanels} 格 · 已分析 {info.PagesDone}/{info.PagesTotal} 页\n" +
+            current + "\n已完成的章节可立即阅读，其余在后台继续；切换文件会取消本次分析。";
     }
 
     private void ShowPanelNotice(PanelAnalysisResult result)
@@ -790,32 +1036,92 @@ public sealed class MainWindow : Window
         _panelCts = cts;
         var token = cts.Token;
         var explicitChapters = _sourceChapters?.ToArray();
-        ShowPanelProgress(0, 0);
+        ShowPanelProgress(new PanelProgressInfo());
 
         Task.Run(() =>
         {
             try
             {
-                int lastPosted = -1;
                 using IPageProvider provider = explicitChapters is { Length: > 0 }
                     ? new BookProvider(explicitChapters, path)
                     : PageSourceFactory.Open(path);
-                var result = PanelAnalyzer.Analyze(provider, fp, (done, total) =>
+                var ranges = BuildPanelRanges(provider);
+                int totalChapters = ranges.Count;
+                int pagesTotal = provider.Pages.Count;
+                var initial = new PanelProgressInfo
                 {
-                    if (token.IsCancellationRequested) return;
-                    if (done != total && total > 0 && done - lastPosted < Math.Max(1, total / 50)) return;
-                    lastPosted = done;
-                    int d = done, t = total;
+                    TotalChapters = totalChapters,
+                    PagesTotal = pagesTotal,
+                };
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (gen == _panelGen && _panelRunning) ShowPanelProgress(initial);
+                }));
+
+                var allPages = new List<PanelPageGaps>(pagesTotal);
+                int completed = 0;
+                int cumulativePanels = 0;
+                long lastPostedTick = 0;
+                for (int rangeIndex = 0; rangeIndex < totalChapters; rangeIndex++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var range = ranges[rangeIndex];
+                    var chapterPages = PanelAnalyzer.AnalyzeRange(provider, range.StartPage, range.PageCount, (done, _) =>
+                    {
+                        if (token.IsCancellationRequested) return;
+                        long now = Environment.TickCount64;
+                        if (now - lastPostedTick < 140) return;
+                        lastPostedTick = now;
+                        var info = new PanelProgressInfo
+                        {
+                            CompletedChapters = completed,
+                            TotalChapters = totalChapters,
+                            CumulativePanels = cumulativePanels,
+                            PagesDone = allPages.Count + done,
+                            PagesTotal = pagesTotal,
+                            CurrentChapter = rangeIndex + 1,
+                            CurrentChapterPagesDone = done,
+                            CurrentChapterPagesTotal = range.PageCount,
+                            CurrentChapterLabel = range.Label,
+                        };
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (gen == _panelGen && _panelRunning) ShowPanelProgress(info);
+                        }));
+                    }, token);
+                    token.ThrowIfCancellationRequested();
+                    allPages.AddRange(chapterPages);
+                    completed++;
+                    var partial = PanelAnalyzer.BuildResult(fp, new List<PanelPageGaps>(allPages));
+                    cumulativePanels = partial.Panels.Count;
+                    var ready = new PanelProgressInfo
+                    {
+                        CompletedChapters = completed,
+                        TotalChapters = totalChapters,
+                        CumulativePanels = cumulativePanels,
+                        PagesDone = allPages.Count,
+                        PagesTotal = pagesTotal,
+                        CurrentChapter = rangeIndex + 1,
+                        CurrentChapterPagesDone = range.PageCount,
+                        CurrentChapterPagesTotal = range.PageCount,
+                        CurrentChapterLabel = range.Label,
+                    };
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        if (gen == _panelGen && _panelRunning) ShowPanelProgress(d, t);
+                        if (gen == _panelGen && fp == _sourceFingerprint && chapterId == _sourceChapterId &&
+                            _panelRunning)
+                            OnPanelChapterReady(gen, fp, chapterId, partial, ready);
                     }));
-                }, token);
+                }
+
                 if (token.IsCancellationRequested) return;
-                int decision = result.Summary.PanelCount > 0 && result.Summary.DetectionRate >= 0.6 ? 0 : 1;
+                var result = PanelAnalyzer.BuildResult(fp, allPages);
+                // 完成时若已有分格，界面会立刻进入分格模式；缓存同步记为“已启用”，
+                // 避免用户刚好此时退出时，下次打开又要重新走一遍“待启用”流程。
+                int decision = result.Panels.Count > 0 ? 2 : 1;
                 try { _db!.SavePanelAnalysis(chapterId, fp, decision, result.Pages); }
                 catch (Exception ex) { Log.W($"保存分格结果失败：{ex.Message}"); }
-                Dispatcher.BeginInvoke(new Action(() => OnPanelAnalysisCompleted(gen, fp, chapterId, result, restorePanelAfterRescan)));
+                Dispatcher.BeginInvoke(new Action(() => OnPanelAnalysisCompleted(gen, fp, chapterId, result)));
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -834,7 +1140,78 @@ public sealed class MainWindow : Window
         });
     }
 
-    private void OnPanelAnalysisCompleted(int gen, string fp, long chapterId, PanelAnalysisResult result, bool restorePanelAfterRescan)
+    private static List<PanelChapterRange> BuildPanelRanges(IPageProvider provider)
+    {
+        var ranges = new List<PanelChapterRange>();
+        if (provider is BookProvider book)
+        {
+            for (int i = 0; i < book.ChapterCount; i++)
+            {
+                int count = book.ChapterPageCount(i);
+                if (count <= 0) continue;
+                ranges.Add(new PanelChapterRange(book.ChapterPageStart(i), count, book.Chapters[i].Label));
+            }
+        }
+        if (ranges.Count == 0 && provider.Pages.Count > 0)
+            ranges.Add(new PanelChapterRange(0, provider.Pages.Count, "当前内容"));
+        return ranges;
+    }
+
+    private void OnPanelChapterReady(int gen, string fp, long chapterId, PanelAnalysisResult result, PanelProgressInfo info)
+    {
+        if (gen != _panelGen || fp != _sourceFingerprint || chapterId != _sourceChapterId) return;
+        _panelReady = result;
+        ShowPanelProgress(info);
+        if (result.Panels.Count == 0) return;
+        var livePanels = BuildLivePanelSlices(result, _canvas.PageCount);
+        if (_canvas.IsPanelMode)
+        {
+            _canvas.UpdatePanels(livePanels);
+            UpdatePanelModeUi();
+            UpdateProgressUi();
+            return;
+        }
+        if (_canvas.PositionRestorePending)
+        {
+            var display = new PanelAnalysisResult
+            {
+                Fingerprint = result.Fingerprint,
+                Pages = result.Pages,
+                Panels = livePanels,
+                Summary = result.Summary,
+            };
+            ScheduleAutoPanel(display, fp, chapterId);
+            return;
+        }
+        EnterLivePanelMode(result, livePanels);
+    }
+
+    private static List<PanelSlice> BuildLivePanelSlices(PanelAnalysisResult result, int totalPages)
+    {
+        var list = new List<PanelSlice>(result.Panels.Count + Math.Max(0, totalPages - result.Pages.Count));
+        list.AddRange(result.Panels);
+        int analyzed = 0;
+        if (result.Pages.Count > 0)
+            analyzed = result.Pages.Max(p => p.PageIndex) + 1;
+        for (int p = Math.Max(0, analyzed); p < totalPages; p++)
+            list.Add(new PanelSlice(p, 0f, 1f));
+        return list;
+    }
+
+    private void EnterLivePanelMode(PanelAnalysisResult actual, IReadOnlyList<PanelSlice> livePanels)
+    {
+        if (livePanels.Count == 0 || _canvas.IsPanelMode) return;
+        _pendingAutoPanel = null;
+        CloseZoomPopup();
+        if (_settingsOpen) ToggleSettings();
+        _panelReady = actual;
+        _canvas.EnterPanelMode(livePanels);
+        UpdatePanelModeUi();
+        UpdateProgressUi();
+        ShowChrome();
+    }
+
+    private void OnPanelAnalysisCompleted(int gen, string fp, long chapterId, PanelAnalysisResult result)
     {
         if (gen != _panelGen || fp != _sourceFingerprint || chapterId != _sourceChapterId) return;
         _panelRunning = false;
@@ -844,16 +1221,24 @@ public sealed class MainWindow : Window
         _panelReady = result;
         Log.W($"自动分格分析完成：{result.Summary.PageCount} 页，{result.Summary.PanelCount} 格，" +
               $"检出率 {result.Summary.DetectionRate:P0}，内容覆盖 {result.Summary.Coverage:P0}");
-        if (restorePanelAfterRescan && result.Panels.Count > 0)
+        if (result.Panels.Count > 0)
         {
-            // 旧缓存的决定本来就是“已启用分格”：升级检测算法后自动采用新结果，
-            // 不逼用户再点一次“启用”。旧间隙已在分析阶段抛弃，这里也不会瞬间闪回旧布局。
-            if (_canvas.PositionRestorePending)
+            if (_canvas.IsPanelMode)
+            {
+                _canvas.UpdatePanels(result.Panels);
+                SetPanelDecision(2);
+                HidePanelCard();
+            }
+            else if (_canvas.PositionRestorePending)
             {
                 SetPanelDecision(2);
                 ScheduleAutoPanel(result, fp, chapterId);
+                HidePanelCard();
             }
             else EnterPanelModeFromResult(result, true);
+            UpdatePanelModeUi();
+            UpdateProgressUi();
+            ShowToast($"自动分格完成：{result.Summary.PanelCount} 格 / {result.Summary.PageCount} 页");
         }
         else ShowPanelNotice(result);
     }
@@ -892,7 +1277,7 @@ public sealed class MainWindow : Window
         _panelReady = result;
         _canvas.EnterPanelMode(result.Panels);
         if (persistDecision) SetPanelDecision(2);
-        HidePanelCard();
+        if (!_panelRunning) HidePanelCard();
         UpdatePanelModeUi();
         UpdateProgressUi();
         ShowChrome();
@@ -901,6 +1286,7 @@ public sealed class MainWindow : Window
     private void RestoreFromPanelMode()
     {
         if (!_canvas.IsPanelMode) return;
+        if (_panelRunning) CancelPanelAnalysis(hideCard: true);
         _canvas.RestorePanelMode();
         SetPanelDecision(3);
         HidePanelCard();
@@ -996,6 +1382,23 @@ public sealed class MainWindow : Window
             _zoomInput.Text = $"{_canvas.Zoom * 100:F0}";
     }
 
+    private void UpdateLongPanelHintUi()
+    {
+        bool show = !_libraryVisible && _canvas.IsOpen && _canvas.IsPanelMode && _canvas.IsLongPanel
+            && _settingsPanel?.IsVisible != true;
+        if (_longHintTop is not null)
+            _longHintTop.Visibility = show && _canvas.LongPanelHasMoreAbove ? Visibility.Visible : Visibility.Collapsed;
+        if (_longHintBottom is not null)
+            _longHintBottom.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show || _longHintBottomText is null) return;
+        if (_canvas.LongPanelHasMoreBelow)
+            _longHintBottomText.Text = "下方还有内容  ↓";
+        else if (_canvas.PanelCursor < _canvas.PanelCount - 1)
+            _longHintBottomText.Text = "本格已读完  ↓ 下一格";
+        else
+            _longHintBottomText.Text = "本格已读完 · 最后一格";
+    }
+
     private void UpdateProgressUi()
     {
         var (frac, label) = _canvas.Progress;
@@ -1006,6 +1409,7 @@ public sealed class MainWindow : Window
         }
         if (_pageLabel is not null) _pageLabel.Text = label;
         UpdateZoomUi();
+        UpdateLongPanelHintUi();
     }
 
     private void SyncModeChecks()
@@ -1185,7 +1589,8 @@ public sealed class MainWindow : Window
         if (_bottomBar?.IsMouseOver == true || _zoomPopup?.IsMouseOver == true || _panelCard?.IsMouseOver == true) return;   // 浮条/卡片上滚轮不翻页
         if (_canvas.IsPanelMode)
         {
-            _canvas.StepPanel(e.Delta > 0 ? -1 : 1);
+            // 普通格仍一格一次；超长格由 canvas 决定先格内滚动、到边界才换格。
+            _canvas.PanelWheel(e.Delta, BookPrefs.WheelPx * Dpi);
             UpdateProgressUi();
             e.Handled = true;
             return;
@@ -1244,6 +1649,7 @@ public sealed class MainWindow : Window
         if (!_dragging) return;
         var p = e.GetPosition(this);
         _canvas.PanPhysical((float)((p.X - _dragLast.X) * Dpi), (float)((p.Y - _dragLast.Y) * Dpi));
+        if (_canvas.IsPanelMode) UpdateProgressUi();   // 超长格上下拖时即时更新百分比/提示（普通格无变化）
         _dragLast = p;
     }
 
@@ -1270,6 +1676,7 @@ public sealed class MainWindow : Window
             else if (libraryCtrl && e.Key == Key.O) { OpenDialog(); e.Handled = true; }
             else if (libraryCtrl && e.Key == Key.D) { OpenFolderDialog(); e.Handled = true; }
             else if (libraryCtrl && e.Key == Key.L) { ShowLibrary(); e.Handled = true; }
+            else if (libraryCtrl && e.Key == Key.W) { CloseCurrentManga(); e.Handled = true; }
             return;
         }
         // 缩放输入框聚焦时，把键盘交还给输入框（否则 PreviewKeyDown 全吞，回车/退格都不灵）
@@ -1300,6 +1707,8 @@ public sealed class MainWindow : Window
             case Key.PageUp: PageOrScroll(-1f); break;
             case Key.O when ctrl: OpenDialog(); break;
             case Key.D when ctrl: OpenFolderDialog(); break;
+            case Key.W when ctrl: CloseCurrentManga(); break;
+            case Key.B when ctrl: AddBookmarkAtCurrentPage(); break;
             case Key.L when ctrl: ShowLibrary(); break;
             case Key.G when ctrl: AnalyzePanels(); break;
             case Key.M when ctrl: _canvas.SetReadMode((_canvas.ReadMode + 1) % 3); SyncModeChecks(); break;
@@ -1328,7 +1737,7 @@ public sealed class MainWindow : Window
     {
         if (_canvas.IsPanelMode)
         {
-            _canvas.StepPanel(screens > 0 ? 1 : -1);
+            _canvas.PanelStepOrScroll(screens);
             UpdateProgressUi();
         }
         else if (_canvas.ReadMode != 0)
@@ -1436,6 +1845,8 @@ public sealed class MainWindow : Window
                             _sourceFingerprint = fp;
                             _sourceChapterId = chapterId;
                             _sourceChapters = null;
+                            _currentLibraryBookId = 0;
+                            _readingChapters = null;
                             _panelReady = cached;
                             _canvas.SetProvider(opened, _db, bookId, chapterId, prog);
                             _canvas.ApplySuggestedMode(suggested);
@@ -1454,6 +1865,8 @@ public sealed class MainWindow : Window
                                   (cached is null ? (panelRescan ? $" 分格缓存为旧检测算法（决定={cacheDecision}）" : " 无分格缓存")
                                                   : $" 分格缓存决定={cacheDecision}"));
                             HideLibrary();
+                            if (_emptyState is not null) _emptyState.Visibility = Visibility.Collapsed;
+                            UpdateSourceDependentMenus();
                         }
                         catch (Exception ex)
                         {
@@ -1495,8 +1908,10 @@ public sealed class MainWindow : Window
         _hud.Visibility = Visibility.Collapsed;
         _libraryVisible = true;
         library.Visibility = Visibility.Visible;
+        if (_emptyState is not null) _emptyState.Visibility = Visibility.Collapsed;
         library.ShowHome();
         Title = "书库 — ToonReader";
+        UpdateSourceDependentMenus();
         library.Focus();
     }
 
@@ -1511,7 +1926,12 @@ public sealed class MainWindow : Window
             library.SetBusy(false);
             library.Visibility = Visibility.Collapsed;
         }
-        _hud.Visibility = _hudVisible ? Visibility.Visible : Visibility.Collapsed;
+        bool hasSource = !string.IsNullOrWhiteSpace(_sourcePath);
+        if (_emptyState is not null)
+            _emptyState.Visibility = hasSource ? Visibility.Collapsed : Visibility.Visible;
+        _hud.Visibility = _hudVisible && hasSource ? Visibility.Visible : Visibility.Collapsed;
+        if (!hasSource) Title = "ToonReader 条漫阅读器";
+        UpdateSourceDependentMenus();
     }
 
     private void CloseSettings()
@@ -1537,10 +1957,183 @@ public sealed class MainWindow : Window
             _panelAutoButton.IsEnabled = !_libraryVisible && !_canvas.IsPanelMode && !string.IsNullOrEmpty(_sourcePath);
     }
 
+    private void UpdateSourceDependentMenus()
+    {
+        bool open = _canvas is not null && _canvas.IsOpen && !string.IsNullOrWhiteSpace(_sourcePath);
+        bool libraryBook = open && _currentLibraryBookId > 0;
+        if (_closeCurrentMenuItem is not null) _closeCurrentMenuItem.IsEnabled = open;
+        if (_setCoverMenuItem is not null) _setCoverMenuItem.IsEnabled = libraryBook && !_libraryVisible;
+        if (_addBookmarkMenuItem is not null) _addBookmarkMenuItem.IsEnabled = libraryBook && !_libraryVisible;
+        if (_manageBookmarksMenuItem is not null) _manageBookmarksMenuItem.IsEnabled = libraryBook;
+    }
+
+    private ReadingChapterInfo? FindReadingChapter(int page)
+    {
+        var chapters = _readingChapters;
+        if (chapters is null) return null;
+        foreach (var c in chapters)
+            if (c.PageCount > 0 && page >= c.StartPage && page < c.StartPage + c.PageCount)
+                return c;
+        return null;
+    }
+
+    /// <summary>关闭当前漫画：取消分析、保存进度、释放解码/分格/provider 资源并显示空状态。</summary>
+    private void CloseCurrentManga(bool showToast = true)
+    {
+        if (_canvas is null || (!_canvas.IsOpen && string.IsNullOrWhiteSpace(_sourcePath)))
+        {
+            if (showToast) ShowToast("没有打开的漫画");
+            return;
+        }
+        CancelPanelAnalysis();
+        try { _canvas.CloseProvider(); }
+        catch (Exception ex) { Log.W($"关闭当前漫画时释放资源失败：{ex.Message}"); }
+        _sourcePath = null;
+        _sourceFingerprint = "";
+        _sourceChapterId = 0;
+        _sourceChapters = null;
+        _currentLibraryBookId = 0;
+        _readingChapters = null;
+        _panelReady = null;
+        _pendingAutoPanel = null;
+        CloseZoomPopup();
+        CloseSettings();
+        if (_bottomBar is not null) _bottomBar.Visibility = Visibility.Collapsed;
+        _hud.Visibility = Visibility.Collapsed;
+        if (_libraryVisible)
+        {
+            if (_emptyState is not null) _emptyState.Visibility = Visibility.Collapsed;
+            Title = "书库 — ToonReader";
+        }
+        else
+        {
+            if (_emptyState is not null) _emptyState.Visibility = Visibility.Visible;
+            Title = "ToonReader 条漫阅读器";
+        }
+        UpdatePanelModeUi();
+        UpdateProgressUi();
+        UpdateSourceDependentMenus();
+        if (showToast) ShowToast("已关闭当前漫画，解码与分格资源已释放");
+    }
+
+    private void SetCurrentPageAsCover()
+    {
+        if (_libraryVisible || _currentLibraryBookId <= 0 || _readingChapters is null || !_canvas.IsOpen)
+        {
+            ShowToast("请先打开书库中的漫画，再设置封面", true);
+            return;
+        }
+        var chapter = FindReadingChapter(_canvas.CurrentPageIdx);
+        if (chapter is null)
+        {
+            ShowToast("当前页没有对应的章节信息", true);
+            return;
+        }
+        long bookId = _currentLibraryBookId;
+        var db = _db;
+        if (db is null) { ShowToast("书库数据库不可用", true); return; }
+        int local = Math.Clamp(_canvas.CurrentPageIdx - chapter.StartPage, 0, Math.Max(0, chapter.PageCount - 1));
+        string chapterPath = chapter.FilePath;
+        string coverPath = LibraryCover.PathFor(bookId);
+        ShowToast("正在生成封面…");
+        Task.Run(() =>
+        {
+            bool ok;
+            string? error;
+            try { ok = PageThumbnails.SavePage(chapterPath, local, coverPath, 720, 90, out error); }
+            catch (Exception ex) { ok = false; error = ex.Message; }
+            if (ok)
+            {
+                try { db.MarkCoverCustom(bookId, true); }
+                catch (Exception ex) { ok = false; error = ex.Message; }
+            }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (ok) ShowToast("已把当前页设为书库封面");
+                else ShowToast($"设置封面失败：{error}", true);
+            }));
+        });
+    }
+
+    private void AddBookmarkAtCurrentPage()
+    {
+        if (_libraryVisible || _currentLibraryBookId <= 0 || _readingChapters is null || !_canvas.IsOpen)
+        {
+            ShowToast("书签只保存在书库漫画中，请先打开书库中的漫画", true);
+            return;
+        }
+        int page = _canvas.CurrentPageIdx;
+        var chapter = FindReadingChapter(page);
+        if (chapter is null)
+        {
+            ShowToast("当前页没有对应的章节信息", true);
+            return;
+        }
+        string? note = TextPromptDialog.Show(this, "添加书签",
+            $"记录当前页（{chapter.Label} 第 {Math.Clamp(page - chapter.StartPage, 0, Math.Max(0, chapter.PageCount - 1)) + 1} 页）。\n备注可以留空，之后可在书库详情页的书签标签中修改。",
+            "", true, "保存书签");
+        if (note is null) return;
+        long bookId = _currentLibraryBookId;
+        var db = _db;
+        if (db is null) { ShowToast("书库数据库不可用", true); return; }
+        int local = Math.Clamp(page - chapter.StartPage, 0, Math.Max(0, chapter.PageCount - 1));
+        int chapterCount = Math.Max(1, chapter.PageCount);
+        string thumbFile = BookmarkAssets.NewFileName();
+        string thumbPath = BookmarkAssets.PathFor(thumbFile);
+        long chapterId = chapter.Id;
+        string label = chapter.Label;
+        string chapterTitle = chapter.Title;
+        string chapterPath = chapter.FilePath;
+        ShowToast("正在保存书签…");
+        Task.Run(() =>
+        {
+            bool thumbOk;
+            string? thumbError = null;
+            try { thumbOk = PageThumbnails.SavePage(chapterPath, local, thumbPath, 240, 82, out thumbError); }
+            catch (Exception ex) { thumbOk = false; thumbError = ex.Message; }
+            if (!thumbOk)
+            {
+                try { if (File.Exists(thumbPath)) File.Delete(thumbPath); } catch { }
+                thumbFile = "";
+            }
+            long id = 0;
+            string dbError = "";
+            try
+            {
+                id = db.AddBookmark(bookId, chapterId, label, chapterTitle, local, chapterCount, page, note,
+                    thumbOk ? thumbFile : null);
+            }
+            catch (Exception ex) { dbError = ex.Message; }
+            if (id == 0)
+            {
+                try { if (File.Exists(thumbPath)) File.Delete(thumbPath); } catch { }
+            }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (id == 0) ShowToast($"添加书签失败：{dbError}", true);
+                else if (!thumbOk) ShowToast($"已添加书签，但缩略图生成失败：{thumbError}", true);
+                else ShowToast($"已添加书签：{label} 第 {local + 1} 页");
+            }));
+        });
+    }
+
+    private void OpenCurrentBookBookmarks()
+    {
+        long bookId = _currentLibraryBookId;
+        if (bookId <= 0)
+        {
+            ShowToast("请先打开书库中的漫画", true);
+            return;
+        }
+        ShowLibrary();
+        _libraryView?.ShowBookmarks(bookId);
+    }
+
     /// <summary>打开书库里的一本书（可指定真实章节 id 跳章首）。后台先做一次增量刷新，
     /// 再按数据库里的章节顺序构造 BookProvider，并复用与自动打开相同的分格缓存/进度逻辑。
     /// 进度与分格缓存锚定隐藏源章 id；回写进度时按页映射回真实章节 id。</summary>
-    private void OpenLibraryBook(long bookId, long? chapterId = null)
+    private void OpenLibraryBook(long bookId, long? chapterId = null, int chapterLocalPage = 0,
+        int fallbackGlobalPageIndex = -1)
     {
         var db = _db;
         var library = _libraryView;
@@ -1578,22 +2171,38 @@ public sealed class MainWindow : Window
                 provider = bookProvider;
 
                 ProgressSnapshot? progress = db.LoadProgress(bookId);
+                bool jumped = false;
                 if (chapterId is > 0)
                 {
                     int index = chapters.FindIndex(c => c.Id == chapterId.Value);
                     if (index >= 0 && index < bookProvider.ChapterCount)
                     {
+                        int count = bookProvider.ChapterPageCount(index);
+                        int local = Math.Clamp(chapterLocalPage, 0, Math.Max(0, count - 1));
                         progress = new ProgressSnapshot
                         {
                             BookId = bookId,
                             ChapterId = chapterId.Value,
-                            PageIndex = bookProvider.ChapterPageStart(index),
+                            PageIndex = bookProvider.ChapterPageStart(index) + local,
                             CanvasOffsetPx = 0,
                             ZoomScale = progress?.ZoomScale ?? 1f,
                             Mode = progress?.Mode ?? 0,
                         };
+                        jumped = true;
                     }
                     else Log.W($"书库跳章失败（章节已不存在）：book={bookId} chapter={chapterId}");
+                }
+                if (!jumped && fallbackGlobalPageIndex >= 0)
+                {
+                    progress = new ProgressSnapshot
+                    {
+                        BookId = bookId,
+                        ChapterId = progress?.ChapterId ?? sourceId,
+                        PageIndex = Math.Clamp(fallbackGlobalPageIndex, 0, Math.Max(0, bookProvider.Pages.Count - 1)),
+                        CanvasOffsetPx = 0,
+                        ZoomScale = progress?.ZoomScale ?? 1f,
+                        Mode = progress?.Mode ?? 0,
+                    };
                 }
 
                 string fp = LibraryScanner.LibraryFingerprint(chapters);
@@ -1616,6 +2225,13 @@ public sealed class MainWindow : Window
 
                 long[] chapterIds = chapters.Select(c => c.Id).ToArray();
                 long sourceChapterId = sourceId;
+                var readingChapters = new List<ReadingChapterInfo>(chapters.Count);
+                for (int i = 0; i < chapters.Count && i < bookProvider.ChapterCount; i++)
+                {
+                    readingChapters.Add(new ReadingChapterInfo(chapters[i].Id, chapters[i].Label,
+                        chapters[i].Title, chapters[i].FilePath, bookProvider.ChapterPageStart(i),
+                        bookProvider.ChapterPageCount(i)));
+                }
                 Func<int, long> chapterIdForPage = page =>
                 {
                     try
@@ -1647,6 +2263,8 @@ public sealed class MainWindow : Window
                         // 保留入库时的原始标签：BookProvider 会给打开失败的章追加"(跳过)"，
                         // 重分析时再拿这份列表重建，避免反复打开失败时标签越叠越长。
                         _sourceChapters = specs;
+                        _currentLibraryBookId = bookId;
+                        _readingChapters = readingChapters;
                         _panelReady = cached;
                         try
                         {
@@ -1664,6 +2282,8 @@ public sealed class MainWindow : Window
                                 AnalyzePanels(true);
                             }
                             HideLibrary();
+                            if (_emptyState is not null) _emptyState.Visibility = Visibility.Collapsed;
+                            UpdateSourceDependentMenus();
                         }
                         catch (Exception ex)
                         {
@@ -1726,6 +2346,12 @@ public sealed class MainWindow : Window
 
     private void RefreshSettingsRows()
     {
+        PanelCacheStats? cacheStats = null;
+        try { cacheStats = _db?.GetPanelCacheStats(); }
+        catch (Exception ex) { Log.W($"读取分格缓存统计失败：{ex.Message}"); }
+        string cacheLine = cacheStats is null
+            ? "分格缓存：不可用"
+            : $"分格缓存：{cacheStats.Chapters} 章 / {cacheStats.Pages} 页 / 决策 {cacheStats.Decisions} 条 / JSON {FormatBytes(cacheStats.JsonBytes)}";
         var lines = new List<string>
         {
             "阅读设置（F2 关闭）",
@@ -1737,9 +2363,11 @@ public sealed class MainWindow : Window
             "",
             "F1 使用说明 · F3 调试信息 · F11 全屏",
             "Ctrl+O 开文件 · Ctrl+D 开文件夹/整部漫画 · Ctrl+L 书库",
+            "Ctrl+W 关闭当前漫画 · Ctrl+B 添加当前页书签",
             "滚轮滚动 · Shift+滚轮精调 · Ctrl+滚轮缩放 · 空格翻屏",
             "自动分格：Ctrl+G 分析/启用 · Esc 或“恢复原样”退出",
             "",
+            cacheLine,
             $"库文件：{_db?.DbPath}",
         };
         for (int i = 0; i < _settingsRows.Count && i < lines.Count; i++) _settingsRows[i].Text = lines[i];
@@ -1748,7 +2376,7 @@ public sealed class MainWindow : Window
     private void BuildSettingsPanel()
     {
         var stack = new StackPanel();
-        for (int i = 0; i < 13; i++)
+        for (int i = 0; i < 15; i++)
         {
             var tb = new TextBlock { FontSize = 14, Margin = new Thickness(0, 2, 0, 2), Foreground = Brushes.White };
             _settingsRows.Add(tb);
@@ -1778,5 +2406,12 @@ public sealed class MainWindow : Window
         };
         Panel.SetZIndex(_settingsPanel, 50);
         _stage.Children.Add(_settingsPanel);
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
+        return $"{bytes / (1024.0 * 1024.0):F1} MB";
     }
 }

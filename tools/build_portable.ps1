@@ -1,10 +1,10 @@
-# 构建便携发布包
+﻿# 构建便携发布包
 #   dist\ToonReader\ToonReader.exe   启动器（系统 csc.exe 编译，.NET Framework 4.8）
-#   dist\ToonReader\app\             程序本体（自包含 .NET 8，约 274 个文件都收在这里）
+#   dist\ToonReader\app\             程序本体、.NET 8 运行时、模型与许可（都收在这里）
 #   dist\ToonReader-<版本>-win-x64-portable.zip
-# 用法: tools\build_portable.ps1 [-Version 1.1] [-Lite]
+# 用法: tools\build_portable.ps1 [-Version 1.2] [-Lite]
 param(
-    [string]$Version = '1.1',
+    [string]$Version = '1.2',
     [switch]$Lite   # 精简版：不带 .NET 运行时（要求目标机装过 .NET 8 Desktop Runtime）
 )
 $ErrorActionPreference = 'Stop'
@@ -34,6 +34,8 @@ try {
         -p:PublishReadyToRun=$(-not $Lite) `
         -o $app -v q --nologo
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败 ($LASTEXITCODE)" }
+    # 根目录也放一份第三方声明，方便不进入 app\ 直接查看；详细运行时许可随 app\ 一起发布。
+    Copy-Item -LiteralPath (Join-Path $repo 'THIRD-PARTY-NOTICES.md') -Destination (Join-Path $out 'THIRD-PARTY-NOTICES.md') -Force
 
     # 2) 启动器（系统自带 csc.exe，不需要 VS）
     $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'

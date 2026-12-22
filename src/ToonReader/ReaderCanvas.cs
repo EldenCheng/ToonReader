@@ -49,6 +49,11 @@ public sealed class ReaderCanvas : IDisposable
     private IPageProvider? _provider;
     private readonly PageStore _store = new();
     private DecodePipeline? _pipeline;
+    // AI 超分是“显示层”：只选择已验证的衍生缓存文件，从不写源图。后台解码线程读取以下状态；
+    // 所有换装通过 DecodeRevision 通知，旧解码结果不会把刚换上的增强页覆盖回去。
+    private volatile Func<int, string?>? _upscaleLookup;
+    private volatile bool _upscaleDisplayEnabled;
+    private int _upscaleNavLimit = -1;   // -1 不限，-2 尚无已处理页，>=0 最大可跳页号
     private int _layoutVer = -1;
     private int _layoutForBackW = -1;
     private float _totalH;
@@ -160,6 +165,8 @@ public sealed class ReaderCanvas : IDisposable
     /// <summary>前缓冲恢复待重挂标记：便于 dump/HUD 诊断"当前是否处于失去合成关联状态"。</summary>
     public bool RebindPending { get; private set; }
     public string? DumpPath { get; set; }
+    /// <summary>诊断截图默认同时抓桌面；离屏自动测试只读自己的 D3D 后缓冲时关闭。</summary>
+    public bool DumpDesktop { get; set; } = true;
     private bool _dumped;
     private long _frameDrawCalls, _lastFrameDrawCalls;
     private double _autoCloseAtMs = -1;
@@ -195,6 +202,7 @@ public sealed class ReaderCanvas : IDisposable
     public int PageCount => _store.Count;
     public int CurrentPageIdx => _curPageIdx;
     public bool IsOpen => _provider is not null;
+    public bool IsUpscaleDisplayEnabled => _upscaleDisplayEnabled;
     public int ReadMode => _readMode;
     public bool Rtl => _rtl;
     public int DecodeHintNow => _decodeTargetWidth;
@@ -283,12 +291,18 @@ public sealed class ReaderCanvas : IDisposable
             {
                 int pn = _panels.Count;
                 double pf = pn <= 1 ? 0 : _panelCursor / (double)(pn - 1);
-                return (Math.Clamp(pf, 0, 1), PanelLabel);
+                string pl = PanelLabel;
+                int ppi = _panelCursor >= 0 && _panelCursor < _panels.Count ? _panels[_panelCursor].PageIndex : -1;
+                if (ppi >= 0) { var pp = _store.Peek(ppi); if (pp is { IsEnhanced: true }) pl += " · AI增强"; }
+                return (Math.Clamp(pf, 0, 1), pl);
             }
             int n = Math.Max(1, _store.Count);
             int cur = Math.Clamp(_readMode != 0 ? _pageCursor : _curPageIdx, 0, n - 1);
             double f = n <= 1 ? 0 : cur / (double)(n - 1);
-            return (Math.Clamp(f, 0, 1), $"第 {cur + 1} / {n} 页");
+            string label = $"第 {cur + 1} / {n} 页";
+            var pg = _store.Peek(cur);
+            if (pg is { IsEnhanced: true }) label += " · AI增强";
+            return (Math.Clamp(f, 0, 1), label);
         }
     }
 
@@ -296,6 +310,21 @@ public sealed class ReaderCanvas : IDisposable
     public void JumpToFraction(double f)
     {
         f = Math.Clamp(f, 0, 1);
+        if (_upscaleNavLimit != -1)
+        {
+            if (_upscaleNavLimit < 0) return;
+            if (_panelMode && _panels.Count > 0)
+            {
+                int wanted = (int)Math.Round(f * (_panels.Count - 1));
+                int at = wanted;
+                while (at >= 0 && _panels[at].LastPageIndex > _upscaleNavLimit) at--;
+                if (at >= 0) JumpToPanel(at);
+                return;
+            }
+            int nAllowed = Math.Max(1, _store.Count);
+            JumpToPage(Math.Min(_upscaleNavLimit, (int)Math.Round(f * (nAllowed - 1))));
+            return;
+        }
         if (_panelMode && _panels.Count > 0)
         {
             JumpToPanel((int)Math.Round(f * (_panels.Count - 1)));
@@ -303,6 +332,60 @@ public sealed class ReaderCanvas : IDisposable
         }
         int n = Math.Max(1, _store.Count);
         JumpToPage((int)Math.Round(f * (n - 1)));
+    }
+
+    /// <summary>AI 进度限制下的滑条最大值（0..1）。不限制时恒为 1。</summary>
+    public double ProgressMaxFraction
+    {
+        get
+        {
+            if (_upscaleNavLimit == -1) return 1;
+            if (_upscaleNavLimit < 0 || _store.Count <= 1) return 0;
+            if (_panelMode && _panels.Count > 0)
+            {
+                int at = _panels.Count - 1;
+                while (at >= 0 && _panels[at].LastPageIndex > _upscaleNavLimit) at--;
+                return at < 0 || _panels.Count <= 1 ? 0 : at / (double)(_panels.Count - 1);
+            }
+            return Math.Clamp(_upscaleNavLimit / (double)(_store.Count - 1), 0, 1);
+        }
+    }
+
+    /// <summary>主窗口设置的跳转上限：只允许进度条跳至已处理前缀；-1 不限。-2 表示尚无可用页。</summary>
+    public void SetUpscaleNavigationLimit(int maxPageInclusive) => _upscaleNavLimit = maxPageInclusive < -1 ? -2 : Math.Min(maxPageInclusive, Math.Max(-1, _store.Count - 1));
+
+    /// <summary>把“从头连续可用的页数”换成跳转限制：-1 全部可用，-2 尚无可用页，否则为最大页号。</summary>
+    public static int UpscaleNavigationLimitForPrefix(int totalPages, int readyPrefixPages)
+    {
+        if (totalPages <= 0 || readyPrefixPages <= 0) return -2;
+        return readyPrefixPages >= totalPages ? -1 : Math.Min(readyPrefixPages, totalPages) - 1;
+    }
+
+    /// <summary>指定显示层使用哪个只读缓存路径解析器；实际文件存在性与解码都在后台线程检查。</summary>
+    public void SetUpscaleResolver(Func<int, string?>? lookup) => _upscaleLookup = lookup;
+
+    private string? ResolveUpscalePathForDecode(int idx)
+    {
+        if (!_upscaleDisplayEnabled) return null;
+        try { return _upscaleLookup?.Invoke(idx); } catch { return null; }
+    }
+
+    /// <summary>开启/关闭当前内容的 AI 显示。只递增版本让后台按需换装，不在 UI 线程读缓存文件。</summary>
+    public void SetUpscaleDisplay(bool enabled)
+    {
+        if (enabled == _upscaleDisplayEnabled) return;
+        _upscaleDisplayEnabled = enabled;
+        lock (_store.Gate)
+            foreach (var p in _store.Pages) p.DecodeRevision++;
+    }
+
+    /// <summary>任务刚提交的页立即可读：通知后台检查是否在视口窗口，远页等滚动到附近再换装。</summary>
+    public void NotifyUpscalePagesReady(IEnumerable<int> pages)
+    {
+        if (!_upscaleDisplayEnabled) return;
+        lock (_store.Gate)
+            foreach (int i in pages)
+                if (i >= 0 && i < _store.Pages.Count) _store.Pages[i].DecodeRevision++;
     }
 
     /// <summary>跳转到指定页页首。条漫按世界坐标定位到该页起点，页漫同时移动页游标。
@@ -1003,6 +1086,9 @@ public sealed class ReaderCanvas : IDisposable
         ResetLongPanelState();
         _pipeline?.Dispose();
         _pipeline = null;
+        _upscaleDisplayEnabled = false;
+        _upscaleLookup = null;
+        _upscaleNavLimit = -1;
         lock (_store.Gate)
         {
             foreach (var p in _store.Pages) foreach (var s in p.Strips) s.Gpu?.Dispose();
@@ -1054,7 +1140,7 @@ public sealed class ReaderCanvas : IDisposable
         Log.W($"阅读模式={ModeName}{(_readMode == 2 ? (_rtl ? "·右开" : "·左开") : "")}（Ctrl+M 切换）");
 
         UpdateDecodeHint();
-        _pipeline = new DecodePipeline(provider, _store, GetViewInfo, _decodeTargetWidth);
+        _pipeline = new DecodePipeline(provider, _store, GetViewInfo, _decodeTargetWidth, ResolveUpscalePathForDecode);
         _pipeline.Start();
         Wake();
     }
@@ -1078,6 +1164,9 @@ public sealed class ReaderCanvas : IDisposable
         _panelSkip = 0;
         _pipeline?.Dispose();
         _pipeline = null;
+        _upscaleDisplayEnabled = false;
+        _upscaleLookup = null;
+        _upscaleNavLimit = -1;
         lock (_store.Gate)
         {
             foreach (var p in _store.Pages) foreach (var s in p.Strips) s.Gpu?.Dispose();
@@ -2150,7 +2239,7 @@ public sealed class ReaderCanvas : IDisposable
                   $"采样RGB={samples}上帧绘制条带={_lastFrameDrawCalls} 缩放={_zoom:F2} 偏移={_offset:F0} hx0={_hx0:F0}");
 
             // 决定性探针：DXGI 桌面复制抓真实显示器内容（用户眼睛看到的）
-            DumpScreen(DumpPath + ".screen.png");
+            if (DumpDesktop) DumpScreen(DumpPath + ".screen.png");
 
             // 决定性探针2：从 D3D9 侧读取共享面（GetRenderTargetData = WPF 合成读取的同族路径）
             DumpD3D9View();
@@ -2462,6 +2551,8 @@ public sealed class ReaderCanvas : IDisposable
         SaveProgressNow();   // 退出前把本书进度（位置+缩放）落盘（下次打开恢复）
         CompositionTarget.Rendering -= OnRendering;
         _pipeline?.Dispose();
+        _upscaleDisplayEnabled = false;
+        _upscaleLookup = null;
         lock (_store.Gate)
             foreach (var p in _store.Pages) foreach (var s in p.Strips) s.Gpu?.Dispose();
         _provider?.Dispose();

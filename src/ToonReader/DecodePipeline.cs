@@ -18,6 +18,7 @@ public sealed class DecodePipeline : IDisposable
     private readonly PageStore _store;
     private readonly Func<ViewInfo> _view;
     private readonly int _decodeTargetWidth;
+    private readonly Func<int, string?>? _enhancedPath;
     private volatile int _hintOverride = -1;
     /// <summary>动态解码宽度（跟随窗口物理宽度分桶）。只影响之后的解码，不使已解码页失效。</summary>
     public int DecodeTargetWidth
@@ -31,13 +32,16 @@ public sealed class DecodePipeline : IDisposable
     private long _decodedCount, _failedCount;
     private double _lastDecodeMs;
     private string _lastDecodeInfo = "";
+    private int _attemptRevision; // 仅解码线程读写；异常路径也必须只确认本次取到的版本
 
-    public DecodePipeline(IPageProvider provider, PageStore store, Func<ViewInfo> view, int decodeTargetWidth)
+    public DecodePipeline(IPageProvider provider, PageStore store, Func<ViewInfo> view, int decodeTargetWidth,
+        Func<int, string?>? enhancedPath = null)
     {
         _provider = provider;
         _store = store;
         _view = view;
         _decodeTargetWidth = decodeTargetWidth;
+        _enhancedPath = enhancedPath;
         _thread = new Thread(Loop) { IsBackground = true, Name = "decode" };
     }
 
@@ -57,7 +61,10 @@ public sealed class DecodePipeline : IDisposable
                 {
                     if (i < 0 || i >= _store.Count) continue;
                     var p = _store.Peek(i);
-                    if (p is null || p.Decoded || p.Failed) continue;
+                    if (p is null) continue;
+                    bool needsDecode;
+                    lock (_store.Gate) needsDecode = p.DecodeRevision != p.DecodedRevision || (!p.Decoded && !p.Failed);
+                    if (!needsDecode) continue;
                     // 页矩形须与"视口 ±2 屏"相交（Top/Bottom 已含余量，由 UI 计算）
                     if (p.WorldY + p.WorldH < v.Top || p.WorldY > v.Bottom) continue;
                     pick = i;
@@ -69,7 +76,7 @@ public sealed class DecodePipeline : IDisposable
             catch (Exception ex)
             {
                 var p = _store.Peek(pick);
-                if (p is not null) { lock (_store.Gate) p.Failed = true; }
+                if (p is not null) { lock (_store.Gate) { p.Failed = true; p.DecodedRevision = _attemptRevision; } }
                 Interlocked.Increment(ref _failedCount);
                 Log.W($"解码失败 page#{pick} {_provider.Pages[Math.Max(0, Math.Min(pick, _provider.Pages.Count - 1))]}: {ex.Message}");
             }
@@ -80,7 +87,61 @@ public sealed class DecodePipeline : IDisposable
     {
         var p = _store.Peek(idx)!;
         var sw = Stopwatch.StartNew();
-        using var stream = _provider.OpenPage(idx);
+        int revision;
+        lock (_store.Gate) revision = p.DecodeRevision;
+        _attemptRevision = revision;
+        string? enhanced = null;
+        try { enhanced = _enhancedPath?.Invoke(idx); }
+        catch (Exception ex) { Log.W($"AI超分缓存定位失败 page#{idx}，回退原图：{ex.Message}"); }
+        (int w, int h, List<StripModel> strips)? decoded = null;
+        bool usedEnhanced = false;
+        if (!string.IsNullOrEmpty(enhanced))
+        {
+            try
+            {
+                if (!File.Exists(enhanced)) throw new FileNotFoundException("增强缓存已不存在", enhanced);
+                using var enhancedStream = File.OpenRead(enhanced);
+                decoded = DecodeStream(enhancedStream);
+                usedEnhanced = true;
+            }
+            catch (Exception ex)
+            {
+                Log.W($"AI超分缓存页无法解码 page#{idx}，本次回退原图：{ex.Message}");
+            }
+        }
+        if (decoded is null)
+        {
+            using var original = _provider.OpenPage(idx);
+            decoded = DecodeStream(original);
+        }
+        var (w, h, strips) = decoded.Value;
+        lock (_store.Gate)
+        {
+            foreach (var old in p.Strips)
+                if (old.Gpu is not null) _store.GpuDispose.Enqueue(old.Gpu);   // UI 线程统一释放
+            p.W = w; p.H = h;
+            p.Strips = strips;
+            p.Decoded = true;
+            p.Failed = false;
+            p.IsEnhanced = usedEnhanced;
+            // 只确认本次取到的版本；若解码期间 UI 又通知了新增强页/关闭增强，下一次循环会再换装。
+            p.DecodedRevision = revision;
+            _store.Version++;
+        }
+        Interlocked.Increment(ref _decodedCount);
+        // 条带是 4MB 级 LOH 对象，解码流量大，定期压缩大对象堆防工作集膨胀
+        if (_decodedCount % 8 == 0)
+        {
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect();
+        }
+        _lastDecodeMs = sw.Elapsed.TotalMilliseconds;
+        _lastDecodeInfo = $"{(usedEnhanced ? "AI " : "")}{w}x{h}→{strips.Count}条";
+        Log.W($"解码 page#{idx} {(usedEnhanced ? "AI增强" : "原图")}→{w}x{h} 条带={strips.Count} 耗时={sw.ElapsedMilliseconds}ms");
+    }
+
+    private (int w, int h, List<StripModel> strips) DecodeStream(Stream stream)
+    {
 
         // 关键：DecodePixelWidth 是**强制**宽度，源图更窄时会放大（实测 400px 的图被放大到 2560px，
         // 白烧 40 倍内存与解码时间）。所以先探一次源尺寸，只在"源比目标宽"时才降采样。
@@ -111,26 +172,7 @@ public sealed class DecodePipeline : IDisposable
         fcb.CopyPixels(full, stride, 0);
 
         var strips = Slice(w, h, stride, full);
-        sw.Stop();
-        lock (_store.Gate)
-        {
-            foreach (var old in p.Strips)
-                if (old.Gpu is not null) _store.GpuDispose.Enqueue(old.Gpu);   // UI 线程统一释放
-            p.W = w; p.H = h;
-            p.Strips = strips;
-            p.Decoded = true;
-            _store.Version++;
-        }
-        Interlocked.Increment(ref _decodedCount);
-        // 条带是 4MB 级 LOH 对象，解码流量大，定期压缩大对象堆防工作集膨胀
-        if (_decodedCount % 8 == 0)
-        {
-            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect();
-        }
-        _lastDecodeMs = sw.Elapsed.TotalMilliseconds;
-        _lastDecodeInfo = $"{w}x{h}→{strips.Count}条";
-        Log.W($"解码 page#{idx} 原始→{w}x{h} 条带={strips.Count} 耗时={sw.ElapsedMilliseconds}ms");
+        return (w, h, strips);
     }
 
     /// <summary>条带化：页高/宽 &gt; 2（明显长图）才切；每条目标 ≤4MB。</summary>

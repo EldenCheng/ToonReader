@@ -10,6 +10,10 @@ public sealed class PageModel
     public int W = -1, H = -1;          // 解码尺寸（物理像素）
     public bool Decoded;                 // 曾完整解码过
     public bool Failed;                  // 解码失败（不重试）
+    // 以下字段由 PageStore.Gate 保护。读者开启 AI 超分、某页刚处理完或关闭增强时，
+    // UI 只递增 DecodeRevision；后台解码线程如果已取到旧版本，会按新版本重解，避免丢通知。
+    public int DecodeRevision, DecodedRevision;
+    public bool IsEnhanced;              // 当前条带来自已验证的 AI 衍生缓存
     public List<StripModel> Strips = new();
     // 布局（UI 线程计算，无锁读的前提是只在 UI 线程访问）
     public float WorldY, WorldH;

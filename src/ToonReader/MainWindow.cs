@@ -8,7 +8,7 @@ using System.IO;
 
 namespace ToonReader;
 
-public sealed class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
     private readonly RunOptions _opts;
     private readonly Image _host;
@@ -134,6 +134,7 @@ public sealed class MainWindow : Window
     public MainWindow(RunOptions opts)
     {
         _opts = opts;
+        _upscaleCache = UpscaleCacheLocation.CreateDefault();
         Title = "ToonReader 条漫阅读器";
         ApplyAppIcon();
         Width = opts.Width; Height = opts.Height;
@@ -178,6 +179,7 @@ public sealed class MainWindow : Window
         BuildBottomBar();
         BuildZoomPopup();
         BuildPanelCard();
+        BuildUpscaleCard();
         BuildLongPanelHints();
         BuildToast();
         BuildEmptyState();
@@ -250,6 +252,7 @@ public sealed class MainWindow : Window
         };
         Closing += (s, e) =>
         {
+            if (!PrepareUpscaleClose(e)) return;
             try { _panelCts?.Cancel(); } catch { }
             try { _libraryView?.Dispose(); } catch { }
             Log.W(_canvas.ExitSummary()); _canvas.Dispose(); _db?.Dispose();
@@ -263,6 +266,7 @@ public sealed class MainWindow : Window
         {
             _canvas.SampleFps(0.4);
             if (_hudVisible) _hud.Text = _canvas.Hud();
+            UpdateUpscaleClock();
             UpdateProgressUi();
             TryAutoEnterPanel();
             _canvas.WakePublic();
@@ -425,6 +429,14 @@ public sealed class MainWindow : Window
         var settings = new MenuItem { Header = "设置(_S)" };
         settings.Items.Add(Mi("阅读设置…", "F2", ToggleSettings));
         settings.Items.Add(Mi("清除自动分格缓存（重新分析）", null, ClearPanelCaches));
+        _clearUpscaleCacheMenuItem = Mi("清除 AI 超分缓存（释放衍生 JPEG）", null, ClearUpscaleCache);
+        settings.Items.Add(_clearUpscaleCacheMenuItem);
+
+        var ai = new MenuItem { Header = "AI 超分(_A)" };
+        _upscaleMenuItem = Mi("开启当前 AI 超分（单文件或整本逐章）", null, ToggleUpscaleByUser);
+        ai.Items.Add(_upscaleMenuItem);
+        _showUpscaleProgressMenuItem = Mi("显示 AI 超分进度与说明", null, ShowUpscaleCard);
+        ai.Items.Add(_showUpscaleProgressMenuItem);
 
         var help = new MenuItem { Header = "帮助(_H)" };
         help.Items.Add(Mi("使用说明", "F1", ShowHelp));
@@ -436,6 +448,7 @@ public sealed class MainWindow : Window
         _menu.Items.Add(view);
         _menu.Items.Add(zoom);
         _menu.Items.Add(settings);
+        _menu.Items.Add(ai);
         _menu.Items.Add(help);
     }
 
@@ -500,9 +513,21 @@ public sealed class MainWindow : Window
         };
         _panelRestoreButton.Click += (s, e) => RestoreFromPanelMode();
 
+        _upscaleButton = new Button
+        {
+            Content = "AI 超分",
+            Style = DarkButtonStyle(),
+            ToolTip = "在当前阅读器内按需 AI 2× 超分；只处理当前打开范围（整本书逐章），可随时停止",
+            Margin = new Thickness(10, 0, 0, 0),
+            Padding = new Thickness(10, 3, 10, 3),
+            IsEnabled = false,
+        };
+        _upscaleButton.Click += (s, e) => ToggleUpscaleByUser();
+
         var row = new Grid();
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -511,6 +536,7 @@ public sealed class MainWindow : Window
         Grid.SetColumn(_pageLabel, 2); row.Children.Add(_pageLabel);
         Grid.SetColumn(_panelAutoButton, 3); row.Children.Add(_panelAutoButton);
         Grid.SetColumn(_panelRestoreButton, 4); row.Children.Add(_panelRestoreButton);
+        Grid.SetColumn(_upscaleButton, 5); row.Children.Add(_upscaleButton);
 
         _bottomBar = new Border
         {
@@ -1402,10 +1428,21 @@ public sealed class MainWindow : Window
     private void UpdateProgressUi()
     {
         var (frac, label) = _canvas.Progress;
-        if (_progressSlider is not null && !_progressDragging)
+        if (_progressSlider is not null)
         {
-            _progressSlider.Value = frac;
-            _progressSlider.ToolTip = label;
+            double max = _upscaleEnabled ? _canvas.ProgressMaxFraction : 1;
+            _progressSlider.Maximum = max;
+            _progressSlider.IsEnabled = !_upscaleEnabled || _upscaleAllowedPrefix > 0;
+            if (!_progressDragging)
+            {
+                _progressSlider.Value = Math.Min(frac, max);
+                string tip = label;
+                if (_upscaleEnabled && _upscaleAllowedPrefix < _canvas.PageCount)
+                    tip += _upscaleAllowedPrefix > 0
+                        ? $" · 已处理前缀 {_upscaleAllowedPrefix}/{_canvas.PageCount} 页，拖动只能跳到这些页"
+                        : " · 尚未有已处理页，暂时不能拖动跳转";
+                _progressSlider.ToolTip = tip;
+            }
         }
         if (_pageLabel is not null) _pageLabel.Text = label;
         UpdateZoomUi();
@@ -1785,6 +1822,7 @@ public sealed class MainWindow : Window
         catch (Exception ex) { Log.W($"书库路径预查失败（改按普通文件打开）：{ex.Message}"); }
         if (_libraryVisible) _libraryView?.SetBusy(true, "正在打开…");
         CancelPanelAnalysis();
+        DetachUpscaleForSourceChange();
         if (_panelAutoButton is not null) _panelAutoButton.IsEnabled = false;
         try
         {
@@ -1851,6 +1889,7 @@ public sealed class MainWindow : Window
                             _canvas.SetProvider(opened, _db, bookId, chapterId, prog);
                             _canvas.ApplySuggestedMode(suggested);
                             if (_opts.Zoom > 0) { _canvas.SetZoomAbs(_opts.Zoom); Log.W($"诊断：强制缩放 {_opts.Zoom:F2}x"); }
+                            OnSourceOpenedForUpscale();
                             UpdatePanelModeUi();
                             UpdateProgressUi();
                             if (cached is not null && cacheDecision == 2)
@@ -1900,6 +1939,7 @@ public sealed class MainWindow : Window
         try { if (!string.IsNullOrWhiteSpace(_sourcePath)) _canvas.SaveProgressNow(); }
         catch (Exception ex) { Log.W($"进入书库前保存进度失败：{ex.Message}"); }
         CancelPanelAnalysis();
+        DetachUpscaleForSourceChange();
         CloseSettings();
         CloseZoomPopup();
         _dragging = false;
@@ -1965,6 +2005,7 @@ public sealed class MainWindow : Window
         if (_setCoverMenuItem is not null) _setCoverMenuItem.IsEnabled = libraryBook && !_libraryVisible;
         if (_addBookmarkMenuItem is not null) _addBookmarkMenuItem.IsEnabled = libraryBook && !_libraryVisible;
         if (_manageBookmarksMenuItem is not null) _manageBookmarksMenuItem.IsEnabled = libraryBook;
+        RefreshUpscaleMenus();
     }
 
     private ReadingChapterInfo? FindReadingChapter(int page)
@@ -1986,6 +2027,7 @@ public sealed class MainWindow : Window
             return;
         }
         CancelPanelAnalysis();
+        DetachUpscaleForSourceChange();
         try { _canvas.CloseProvider(); }
         catch (Exception ex) { Log.W($"关闭当前漫画时释放资源失败：{ex.Message}"); }
         _sourcePath = null;
@@ -2144,6 +2186,7 @@ public sealed class MainWindow : Window
         }
         if (_libraryVisible && library is not null) library.SetBusy(true, "正在打开…");
         CancelPanelAnalysis();
+        DetachUpscaleForSourceChange();
         if (_panelAutoButton is not null) _panelAutoButton.IsEnabled = false;
 
         Task.Run(() =>
@@ -2272,6 +2315,7 @@ public sealed class MainWindow : Window
                             attached = true;
                             _canvas.ApplySuggestedMode(suggested);
                             if (_opts.Zoom > 0) { _canvas.SetZoomAbs(_opts.Zoom); Log.W($"诊断：强制缩放 {_opts.Zoom:F2}x"); }
+                            OnSourceOpenedForUpscale();
                             UpdatePanelModeUi();
                             UpdateProgressUi();
                             if (cached is not null && cacheDecision == 2)
@@ -2349,9 +2393,15 @@ public sealed class MainWindow : Window
         PanelCacheStats? cacheStats = null;
         try { cacheStats = _db?.GetPanelCacheStats(); }
         catch (Exception ex) { Log.W($"读取分格缓存统计失败：{ex.Message}"); }
+        UpscaleCacheStats? upscaleStats = null;
+        try { upscaleStats = _upscaleCache.GetStats(); }
+        catch (Exception ex) { Log.W($"读取 AI 缓存统计失败：{ex.Message}"); }
         string cacheLine = cacheStats is null
             ? "分格缓存：不可用"
             : $"分格缓存：{cacheStats.Chapters} 章 / {cacheStats.Pages} 页 / 决策 {cacheStats.Decisions} 条 / JSON {FormatBytes(cacheStats.JsonBytes)}";
+        string aiCacheLine = upscaleStats is null
+            ? "AI 增强缓存：不可用"
+            : $"AI 增强缓存：{upscaleStats.Entries} 个源 / {upscaleStats.Pages} 页 / {FormatBytes(upscaleStats.Bytes)}（LRU 上限 {FormatBytes(upscaleStats.LimitBytes)}）";
         var lines = new List<string>
         {
             "阅读设置（F2 关闭）",
@@ -2360,14 +2410,18 @@ public sealed class MainWindow : Window
             $"[2] 阅读模式        {_canvas.ModeName}   （循环 条漫→单页→双页）",
             $"[3] 双页方向        {(_canvas.Rtl ? "右开（日漫）" : "左开")}   （切换）",
             $"[4] 解码宽度        {_canvas.DecodeHintNow} px   （随窗口自动）",
+            $"AI 超分状态       {UpscaleSettingsStatus()}",
             "",
             "F1 使用说明 · F3 调试信息 · F11 全屏",
             "Ctrl+O 开文件 · Ctrl+D 开文件夹/整部漫画 · Ctrl+L 书库",
             "Ctrl+W 关闭当前漫画 · Ctrl+B 添加当前页书签",
             "滚轮滚动 · Shift+滚轮精调 · Ctrl+滚轮缩放 · 空格翻屏",
             "自动分格：Ctrl+G 分析/启用 · Esc 或“恢复原样”退出",
+            "AI 超分：底部按钮或“AI 超分”菜单开启；进度条只跳已处理前缀",
             "",
             cacheLine,
+            aiCacheLine,
+            $"AI 缓存目录：{upscaleStats?.Root ?? _upscaleCache.Root}",
             $"库文件：{_db?.DbPath}",
         };
         for (int i = 0; i < _settingsRows.Count && i < lines.Count; i++) _settingsRows[i].Text = lines[i];
@@ -2376,7 +2430,7 @@ public sealed class MainWindow : Window
     private void BuildSettingsPanel()
     {
         var stack = new StackPanel();
-        for (int i = 0; i < 15; i++)
+        for (int i = 0; i < 22; i++)
         {
             var tb = new TextBlock { FontSize = 14, Margin = new Thickness(0, 2, 0, 2), Foreground = Brushes.White };
             _settingsRows.Add(tb);
@@ -2392,6 +2446,16 @@ public sealed class MainWindow : Window
         };
         _settingsClearPanelButton.Click += (s, e) => ClearPanelCaches();
         stack.Children.Add(_settingsClearPanelButton);
+        _settingsClearUpscaleButton = new Button
+        {
+            Content = "清除 AI 超分缓存（停止任务并释放全部增强 JPEG）",
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 8, 0, 0),
+            Padding = new Thickness(10, 4, 10, 4),
+            Style = DarkButtonStyle(),
+        };
+        _settingsClearUpscaleButton.Click += (s, e) => ClearUpscaleCache();
+        stack.Children.Add(_settingsClearUpscaleButton);
         _settingsPanel = new Border
         {
             Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x14, 0x16, 0x1C)),

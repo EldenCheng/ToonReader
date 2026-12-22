@@ -3,6 +3,8 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
+    <!-- 应用与原生 DirectML/ONNX 运行时均为 x64；也必须显式指定，包才会部署 DirectML.dll。 -->
+    <PlatformTarget>x64</PlatformTarget>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -16,12 +18,12 @@
     <ApplicationIcon>..\..\Design\app.ico</ApplicationIcon>
 
     <!-- 发布版本号：只改这里。AssemblyVersion 决定 exe 属性页里的版本 -->
-    <Version>1.1</Version>
-    <AssemblyVersion>1.1.0.0</AssemblyVersion>
-    <FileVersion>1.1.0.0</FileVersion>
+    <Version>1.2</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
     <Product>ToonReader</Product>
     <AssemblyTitle>ToonReader 条漫阅读器</AssemblyTitle>
-    <Description>Windows 原生条漫（webtoon）阅读器：竖向无缝滚动、RAR/ZIP/CBZ/EPUB/文件夹直读、自动记忆阅读进度与缩放。便携免安装。</Description>
+    <Description>Windows 原生本地条漫（webtoon）阅读器：竖向无缝滚动、多格式直读、本地书库、自动分格与按需 AI 超分。便携免安装。</Description>
     <Company>EldenCheng</Company>
     <Copyright>Copyright (c) 2025 EldenCheng</Copyright>
     <RepositoryUrl>https://github.com/EldenCheng/ToonReader</RepositoryUrl>
@@ -29,6 +31,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="ToonReader.Checks" />
     <!-- 使用说明：单一来源（Design\使用说明.md），编译进 exe，F1 直接读出来显示 -->
     <EmbeddedResource Include="..\..\Design\使用说明.md">
       <LogicalName>Help.md</LogicalName>
@@ -45,6 +48,26 @@
     <!-- 阶段 1：进度/书库单文件库 -->
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.34" />
     <PackageReference Include="System.Memory" Version="4.5.5" />
+    <!-- 阶段 5：阅读器内按需超分（DirectML 在本机 GPU 推理，失败时任务内回退 CPU）。 -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- 随程序分发的保真 2× 模型；运行时不联网下载，也不依赖开发机的 Python 实验环境。 -->
+    <EmbeddedResource Include="Assets\UpscaleModels\swin_unet_art_scale2x.onnx">
+      <LogicalName>ToonReader.UpscaleModels.swin_unet_art_scale2x.onnx</LogicalName>
+    </EmbeddedResource>
+    <!-- 模型许可与 ONNX Runtime / DirectML 原生包许可见每个发布包的 app\ 目录。 -->
+    <None Update="Assets\Licenses\*.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Assets\UpscaleModels\LICENSE-nunif-waifu2x.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- DirectML NuGet 默认把调试层 DLL/PDB、符号和 C++ 导入库一并复制；它们不参与托管程序的运行时。
+       发布时去掉这些可选项，保留推理必需的 DirectML.dll 与 onnxruntime.dll。 -->
+  <Target Name="TrimUnusedNativePublishArtifacts" AfterTargets="Publish">
+    <Delete Files="$(PublishDir)DirectML.Debug.dll;$(PublishDir)DirectML.Debug.pdb;$(PublishDir)DirectML.pdb;$(PublishDir)onnxruntime.lib" />
+  </Target>
 
 </Project>
